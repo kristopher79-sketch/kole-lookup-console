@@ -90,6 +90,24 @@ test('public capacity deduplicates units, uses real equipment type, and drops te
   for (const hidden of ['0001', '0002', 'Private driver', 'truck', 'count', 'Operator']) assert.equal(serialized.includes(hidden), false);
 });
 
+test('capacity resolves an active RGN roster record despite an inactive record for the same truck or operator', () => {
+  const current = [{ createdDateTime: '2026-11-23T12:00:00Z', fields: {
+    UnitNo: '0002', DriverName: 'Private driver 2', DateSent: '2026-11-23', CurrentLocation: 'Charlotte, NC'
+  } }];
+  const active = rosterRow('2', '0002', { TrailerType: "48' RGN" });
+  const inactive = rosterRow('old', '0002', { Status: 'Inactive', Operator_x002f_TeamName: 'Previous driver' });
+  const expected = [{ date: '2026-11-23', location: 'Charlotte, NC', equipment: 'RGN', kind: 'Current' }];
+  for (const roster of [[inactive, active], [active, inactive],
+    [active, rosterRow('old', '0099', { Status: 'Inactive', TMSName: 'Private driver 2' })]]) {
+    assert.deepEqual(buildPortalCapacity({ now, current, roster }).opportunities, expected);
+  }
+  assert.deepEqual(buildPortalCapacity({ now, projected: [capacityRow('2', '0002')], roster: [inactive, active] }).opportunities,
+    [{ ...expected[0], date: '2026-11-24', kind: 'Projected' }]);
+  assert.deepEqual(buildPortalCapacity({ now, current, roster: [inactive] }).opportunities, []);
+  assert.deepEqual(buildPortalCapacity({ now, current, roster: [active, rosterRow('duplicate', '0002')] }).opportunities, []);
+  assert.deepEqual(buildPortalCapacity({ now, current, roster: [inactive, { ...active, fields: { ...active.fields, SoloorTeam: 'Team' } }] }).opportunities, []);
+});
+
 test('capacity excludes bookings through day seven and time off through the additional two-day buffer', () => {
   const base = { now, projected: [capacityRow('1', '0001')], roster: [rosterRow('1', '0001')] };
   const booking = row('40', 'ANY', { Truck_x0020_Number: '1', Pickup_x0020_Offer_x0020_Date: '2026-12-01', Expected_x0020_Delivery_x0020_Da: '2026-12-02' });

@@ -235,9 +235,12 @@ function buildPortalCapacity({ projected = [], current = [], roster = [], orders
   }
   const seenTrucks = new Set();
   const seenPublic = new Set();
+  // Company trucks may be reassigned; historical inactive roster rows are not
+  // competing assignments. Multiple active matches must still fail closed.
+  const activeRoster = roster.filter(item => key(item.fields?.Status) === 'ACTIVE');
   for (const candidate of candidates.sort((a, b) => a.kind.localeCompare(b.kind) || Date.parse(b.publishedAt) - Date.parse(a.publishedAt))) {
     if (!candidate.date || candidate.date < today || candidate.date > addDays(today, 7) || !candidate.location || /unverified|unknown|not available/i.test(candidate.location)) continue;
-    const matches = roster.filter(item => sameOperator(candidate.truck, candidate.operator, item.fields || {}));
+    const matches = activeRoster.filter(item => sameOperator(candidate.truck, candidate.operator, item.fields || {}));
     if (matches.length !== 1) continue;
     const driver = matches[0].fields;
     const unit = truckKey(driver.Trucks);
