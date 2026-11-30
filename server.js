@@ -13,6 +13,7 @@ const webpush = require('web-push');
 const { createMemoryCacheBudget, runWithWorkloadSlot, mapSequentialSettled } = require('./server-memory');
 const { createTransferMonitor, coalesceLookupJson } = require('./server-transfer');
 const { buildDriverRosterEditSchema, buildDriverRosterEditPatch, driverRosterEditError } = require('./driver-roster-edit');
+const { createDriverKernelService } = require('./driver-kernel');
 const { createPhotoLibraryService, normalizeEngineName } = require('./photo-library-service');
 const { createFavoritesService } = require('./favorites-service');
 const { createCustomerPortalRoutes } = require('./customer-portal');
@@ -662,8 +663,8 @@ async function fetchWithTimeoutAndRetry(url, options = {}, retryOptions = {}) {
   throw lastError || new Error('Microsoft Graph request failed.');
 }
 
-async function graphGet(token, url, extraHeaders = {}) {
-  const requestKey = `graph-get:${url}:${JSON.stringify(extraHeaders)}`;
+async function graphGet(token, url, extraHeaders = {}, responseType = 'json') {
+  const requestKey = `graph-get:${responseType}:${url}:${JSON.stringify(extraHeaders)}`;
   return coalesceRequest(requestKey, async () => {
     const response = await fetchWithTimeoutAndRetry(url, {
       headers: {
@@ -672,13 +673,14 @@ async function graphGet(token, url, extraHeaders = {}) {
       }
     }, { maxRetries: GRAPH_READ_RETRIES });
 
-    const data = await response.json().catch(() => ({}));
-
     if (!response.ok) {
-      throw new Error(JSON.stringify(data));
+      const data = await response.json().catch(() => ({}));
+      const error = new Error(JSON.stringify(data));
+      error.graphStatus = response.status;
+      throw error;
     }
 
-    return data;
+    return responseType === 'text' ? response.text() : response.json().catch(() => ({}));
   });
 }
 
@@ -10547,7 +10549,11 @@ function buildDriverRosterFieldsFromRecruitingCandidate(candidate = {}, body = {
   setRosterTextField(fields, 'CellPhone2', getDriverRosterDraftText(body, 'cellPhone2', 'CellPhone2') || candidate.secondaryPhone);
   setRosterTextField(fields, 'EmailAddress1', getDriverRosterDraftText(body, 'emailAddress1', 'EmailAddress1') || candidate.email);
   setRosterTextField(fields, 'EmailAddress2', getDriverRosterDraftText(body, 'emailAddress2', 'EmailAddress2'));
-  setRosterTextField(fields, 'DriverType', normalizeDriverRosterDriverType(getDriverRosterDraftText(body, 'driverType', 'DriverType') || candidate.relationshipType));
+  const driverType = normalizeDriverRosterDriverType(getDriverRosterDraftText(body, 'driverType', 'DriverType') || candidate.relationshipType);
+  if (!['%', 'Salaried', 'Per Mile Solo', 'Per Mile Team'].includes(driverType)) {
+    throw driverRosterEditError('Select a Driver Type: %, Salaried, Per Mile Solo, or Per Mile Team.');
+  }
+  fields.DriverType = driverType;
   fields.SoloorTeam = normalizeDriverFunction(
     getDriverRosterDraftText(body, 'soloOrTeam', 'SoloorTeam') || candidate.type
   );
@@ -10620,6 +10626,16 @@ function clearDriverRosterMutationCaches() {
 
 const inFlightDriverRosterEdits = new Set();
 const inFlightDriverRosterTruckEdits = new Set();
+const inFlightRecruitingRosterCreates = new Set();
+const driverKernelService = createDriverKernelService({
+  graphGet,
+  graphPutBinary,
+  getDriveId: () => process.env.DISPATCH_ONEDRIVE_ID || '',
+  getFolderPath: () => process.env.DRIVER_KERNEL_FOLDER_PATH || '/TMS Kernels/DriverInformation',
+  // Encrypted retry tickets survive a process restart without exposing their driver snapshot to the client.
+  getRetrySecret: () => process.env.DRIVER_KERNEL_RETRY_SECRET || process.env.CLIENT_SECRET || '',
+  formatEasternTimestampText
+});
 
 function getDriverRosterEditItemId(value) {
   const itemId = String(value || '').trim();
@@ -13085,6 +13101,9 @@ app.post('/recruiting/candidates/:candidateId/mark-qualified', requireLookupAcce
 });
 
 app.post('/recruiting/candidates/:candidateId/driver-roster', requireLookupAccess, async (req, res) => {
+  let lockedCandidate = '';
+  let lockedTruck = '';
+  let createAttempted = false;
   try {
     const { siteId: recruitingSiteId, lists } = assertRecruitingConfig();
     const { siteId: rosterSiteId, listId: driverRosterListId } = assertDriverRosterConfig();
@@ -13095,8 +13114,23 @@ app.post('/recruiting/candidates/:candidateId/driver-roster', requireLookupAcces
     if (profile.candidate.status !== RECRUITING_CANDIDATE_STATUS.QUALIFIED) {
       return res.status(400).json({ success: false, error: 'Only Qualified candidates can be ported to Driver Roster.' });
     }
+    if (profile.candidate.linkedDriveRosterTruck || profile.candidate.rosterHandoffStatus === RECRUITING_ROSTER_HANDOFF_STATUS.CREATED) {
+      return res.status(409).json({ success: false, error: 'This candidate already has a Driver Roster record. Reload the candidate before continuing.' });
+    }
+    if (inFlightRecruitingRosterCreates.has(candidateId)) {
+      return res.status(409).json({ success: false, error: 'This candidate is already being added to Driver Roster. Wait for that save to finish.' });
+    }
+    inFlightRecruitingRosterCreates.add(candidateId);
+    lockedCandidate = candidateId;
 
     const fields = buildDriverRosterFieldsFromRecruitingCandidate(profile.candidate, req.body);
+    driverKernelService.validate(fields);
+    const truckKey = normalizeTruckKey(fields.Trucks);
+    if (inFlightDriverRosterTruckEdits.has(truckKey)) {
+      return res.status(409).json({ success: false, error: 'That truck assignment is being saved. Try again after it finishes.' });
+    }
+    inFlightDriverRosterTruckEdits.add(truckKey);
+    lockedTruck = truckKey;
     const existingRoster = await findActiveDriverRosterMatchByTruck(token, fields.Trucks);
 
     if (existingRoster) {
@@ -13106,24 +13140,34 @@ app.post('/recruiting/candidates/:candidateId/driver-roster', requireLookupAcces
       });
     }
 
+    createAttempted = true;
     const createdItem = await graphPost(
       token,
       `https://graph.microsoft.com/v1.0/sites/${rosterSiteId}/lists/${driverRosterListId}/items`,
       { fields }
     );
     clearDriverRosterMutationCaches();
-    const createdItemId = createdItem.id || createdItem?.fields?.id;
-    const refreshedRosterItem = createdItemId
-      ? await getDriverRosterItemById(token, createdItemId)
-      : createdItem;
+    const createdItemId = String(createdItem.id || createdItem?.fields?.id || '');
+    if (!/^\d+$/.test(createdItemId)) {
+      throw driverRosterEditError('The create outcome could not be confirmed. Reload Driver Roster before creating another record.', 502);
+    }
+    let refreshedRosterItem = { ...createdItem, id: createdItemId, fields: { ...fields, ...createdItem.fields } };
+    const warnings = [];
+    try { refreshedRosterItem = await getDriverRosterItemById(token, createdItemId); }
+    catch { warnings.push('The saved roster values are shown; the latest server view could not be reloaded.'); }
+    const driverKernel = await driverKernelService.send(token, 'ADD', { id: createdItemId, fields });
 
-    await graphPatch(token, `https://graph.microsoft.com/v1.0/sites/${recruitingSiteId}/lists/${lists.candidates}/items/${encodeURIComponent(profile.candidate.spId)}/fields`, {
-      LinkedDriveRosterTruck: fields.Trucks,
-      RosterHandoffStatus: RECRUITING_ROSTER_HANDOFF_STATUS.CREATED,
-      ActiveFlag: false,
-      QualificationStartedFlag: false,
-      NextFollowUpDate: null
-    });
+    try {
+      await graphPatch(token, `https://graph.microsoft.com/v1.0/sites/${recruitingSiteId}/lists/${lists.candidates}/items/${encodeURIComponent(profile.candidate.spId)}/fields`, {
+        LinkedDriveRosterTruck: fields.Trucks,
+        RosterHandoffStatus: RECRUITING_ROSTER_HANDOFF_STATUS.CREATED,
+        ActiveFlag: false,
+        QualificationStartedFlag: false,
+        NextFollowUpDate: null
+      });
+    } catch {
+      warnings.push('The driver was created, but the Recruiting link could not be confirmed. Check the existing roster record before taking further handoff actions.');
+    }
 
     try {
       await graphPost(token, `https://graph.microsoft.com/v1.0/sites/${recruitingSiteId}/lists/${lists.notes}/items`, {
@@ -13133,24 +13177,35 @@ app.post('/recruiting/candidates/:candidateId/driver-roster', requireLookupAcces
           noteDate: formatEasternDate()
         })
       });
-    } catch (noteError) {
-      console.warn('Driver Roster port note could not be written.', noteError);
+    } catch {
+      warnings.push('The driver was created, but the Recruiting system note could not be recorded.');
     }
 
-    const updatedProfile = await getRecruitingProfile(token, candidateId);
+    let updatedProfile = { ...profile, candidate: { ...profile.candidate,
+      linkedDriveRosterTruck: fields.Trucks, rosterHandoffStatus: RECRUITING_ROSTER_HANDOFF_STATUS.CREATED } };
+    try { updatedProfile = await getRecruitingProfile(token, candidateId); }
+    catch { warnings.push('Recruiting could not be refreshed. The saved driver is shown.'); }
 
     res.status(201).json({
       success: true,
-      message: `${updatedProfile.candidate.displayName || updatedProfile.candidate.title || 'Candidate'} was ported to Driver Roster as truck ${fields.Trucks}.`,
+      created: true,
+      message: `Driver Roster record created. ${driverKernel.status === 'queued' ? driverKernel.message : ''}`.trim(),
+      warning: warnings.join(' '),
+      driverKernel,
       roster: cleanDriverRosterItem(refreshedRosterItem),
       ...updatedProfile
     });
   } catch (error) {
-    console.error(error);
     res.status(error.statusCode || 500).json({
       success: false,
-      error: error.message || 'Unable to create Driver Roster record from recruiting candidate.'
+      requiresReload: createAttempted,
+      error: createAttempted
+        ? 'The create outcome could not be confirmed. Reload Driver Roster and check for the driver before creating another record.'
+        : error.safeForClient ? error.message : 'Unable to create Driver Roster record from recruiting candidate.'
     });
+  } finally {
+    if (lockedCandidate) inFlightRecruitingRosterCreates.delete(lockedCandidate);
+    if (lockedTruck) inFlightDriverRosterTruckEdits.delete(lockedTruck);
   }
 });
 
@@ -20988,12 +21043,19 @@ app.get('/driver-roster/lookup', requireLookupAccess, async (req, res) => {
 });
 
 app.patch('/driver-roster/:itemId/terminate', requireLookupAccess, async (req, res) => {
+  let lockedId = '';
+  let patchAttempted = false;
   try {
     const itemId = String(req.params.itemId || '').trim();
 
     if (!/^\d+$/.test(itemId)) {
       return res.status(400).json({ success: false, error: 'A valid Driver Roster item ID is required.' });
     }
+    if (inFlightDriverRosterEdits.has(itemId)) {
+      throw driverRosterEditError('This driver is already being saved. Wait for that save to finish.', 409);
+    }
+    inFlightDriverRosterEdits.add(itemId);
+    lockedId = itemId;
 
     const terminationDate = getDriverRosterTerminationDate(req.body?.terminationDate);
     const token = await getGraphToken();
@@ -21029,36 +21091,44 @@ app.patch('/driver-roster/:itemId/terminate', requireLookupAccess, async (req, r
 
     const { siteId, listId } = assertDriverRosterConfig();
     const patchUrl = `https://graph.microsoft.com/v1.0/sites/${siteId}/lists/${listId}/items/${encodeURIComponent(itemId)}/fields`;
+    driverKernelService.validate(currentItem.fields);
 
+    const etag = getDriverRosterEditETag(currentItem);
+    patchAttempted = true;
     await graphPatch(token, patchUrl, {
       Status: 'Inactive',
       TermDate: terminationDate
     }, {
-      'If-Match': currentItem.eTag || currentItem['@odata.etag'] || '*'
+      'If-Match': etag
     });
 
     clearDriverRosterMutationCaches();
 
-    const updatedItem = await getDriverRosterItemById(token, itemId);
+    let updatedItem = { ...currentItem, fields: { ...currentItem.fields, Status: 'Inactive', TermDate: terminationDate } };
+    let warning = '';
+    try { updatedItem = await getDriverRosterItemById(token, itemId); }
+    catch { warning = 'The saved roster values are shown; the latest server view could not be reloaded.'; }
     const updatedRoster = cleanDriverRosterItem(updatedItem);
+    const driverKernel = await driverKernelService.send(token, 'INACTIVATE', {
+      id: itemId, fields: { ...currentItem.fields, Status: 'Inactive', TermDate: terminationDate }
+    });
 
     res.json({
       success: true,
-      message: `${updatedRoster.tmsName || updatedRoster.operatorTeamName || 'Driver'} was terminated effective ${terminationDate}.`,
+      message: `Driver terminated effective ${terminationDate}. ${driverKernel.status === 'queued' ? driverKernel.message : ''}`.trim(),
+      warning,
+      driverKernel,
       roster: updatedRoster
     });
   } catch (error) {
-    const conflict = /412|precondition/i.test(error.message || '');
+    const conflict = Number(error.graphStatus) === 412 || /412|precondition/i.test(error.message || '');
     const statusCode = conflict ? 409 : (error.safeForClient ? error.statusCode : 500);
 
-    console.error('Driver Roster termination failed.', {
-      name: error.name || 'Error',
-      statusCode: error.statusCode || 500,
-      conflict
-    });
+    if (patchAttempted) clearDriverRosterMutationCaches();
 
     res.status(statusCode).json({
       success: false,
+      requiresReload: patchAttempted,
       code: conflict ? 'DRIVER_ROSTER_CHANGED' : undefined,
       error: conflict
         ? 'This Driver Roster record changed while it was being terminated. Refresh it and try again.'
@@ -21066,6 +21136,31 @@ app.patch('/driver-roster/:itemId/terminate', requireLookupAccess, async (req, r
           ? error.message
           : 'Unable to terminate this driver right now.'
     });
+  } finally {
+    if (lockedId) inFlightDriverRosterEdits.delete(lockedId);
+  }
+});
+
+app.post('/driver-roster/:itemId/kernel/retry', requireLookupAccess, async (req, res) => {
+  let lockedId = '';
+  try {
+    const itemId = getDriverRosterEditItemId(req.params.itemId);
+    if (inFlightDriverRosterEdits.has(itemId)) {
+      throw driverRosterEditError('This driver is being saved. Retry request delivery after that save finishes.', 409);
+    }
+    inFlightDriverRosterEdits.add(itemId);
+    lockedId = itemId;
+    const token = await getGraphToken();
+    const item = await getDriverRosterItemById(token, itemId);
+    const driverKernel = await driverKernelService.retry(token, req.body?.retryToken, item);
+    res.json({ success: true, driverKernel });
+  } catch (error) {
+    res.status(error.safeForClient ? error.statusCode : 502).json({
+      success: false,
+      error: error.safeForClient ? error.message : 'Driver setup request delivery could not be checked. Retry shortly.'
+    });
+  } finally {
+    if (lockedId) inFlightDriverRosterEdits.delete(lockedId);
   }
 });
 

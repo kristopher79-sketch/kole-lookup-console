@@ -429,7 +429,7 @@ const RECRUITING_PREVIEW_ROW_LIMIT = 8;
 const RECRUITING_MANUAL_STATUS_OPTIONS = ['Prospect', 'Applied', 'Active Qualification', 'Disqualified', 'Withdrawn', 'Dormant'];
 const RECRUITING_MANUAL_CLOSED_STATUS_OPTIONS = ['Disqualified', 'Withdrawn', 'Dormant'];
 const DRIVER_ROSTER_PORT_STATUS_OPTIONS = ['Active', 'Inactive'];
-const DRIVER_ROSTER_PORT_DRIVER_TYPE_OPTIONS = ['%', 'Company', 'Per Mile Solo', 'Absentee Owner Percentage', 'Unknown'];
+const DRIVER_ROSTER_PORT_DRIVER_TYPE_OPTIONS = ['%', 'Salaried', 'Per Mile Solo', 'Per Mile Team'];
 const DRIVER_ROSTER_PORT_TRAILER_TYPE_OPTIONS = [
   '',
   "53' Conestoga Stepdeck (Team)",
@@ -516,7 +516,7 @@ function createRecruitingDriverRosterPortDraft(candidate = {}) {
   const candidateDriverType = normalizeDriverRosterPortDriverType(candidate.relationshipType);
   const driverType = DRIVER_ROSTER_PORT_DRIVER_TYPE_OPTIONS.includes(candidateDriverType)
     ? candidateDriverType
-    : (candidateDriverType || '%');
+    : (candidateDriverType ? '' : '%');
 
   return {
     operatorTeamName,
@@ -1733,6 +1733,9 @@ export default function App() {
   const [driverTerminationSaving, setDriverTerminationSaving] = useState(false);
   const [driverTerminationError, setDriverTerminationError] = useState('');
   const [driverTerminationMessage, setDriverTerminationMessage] = useState('');
+  const [driverKernelDeliveries, setDriverKernelDeliveries] = useState([]);
+  const [driverKernelRetrySaving, setDriverKernelRetrySaving] = useState(false);
+  const driverKernelRetrySavingRef = useRef(false);
   const driverTerminationSavingRef = useRef(false);
   const driverTerminationDateInputRef = useRef(null);
   const driverTerminationButtonRef = useRef(null);
@@ -2038,6 +2041,8 @@ export default function App() {
   const [driverRosterPortCandidate, setDriverRosterPortCandidate] = useState(null);
   const [driverRosterPortDraft, setDriverRosterPortDraft] = useState(() => createRecruitingDriverRosterPortDraft());
   const [driverRosterPortSaving, setDriverRosterPortSaving] = useState(false);
+  const driverRosterPortSavingRef = useRef(false);
+  const [driverRosterPortNeedsReload, setDriverRosterPortNeedsReload] = useState(false);
   const [driverRosterPortError, setDriverRosterPortError] = useState('');
   const [recruitingSnapshotModalOpen, setRecruitingSnapshotModalOpen] = useState(false);
   const [recruitingSnapshotReport, setRecruitingSnapshotReport] = useState(null);
@@ -5990,6 +5995,7 @@ async function submitDriverTermination(event) {
     }
 
     applyDriverTerminationToClient(data.roster);
+    recordDriverKernelDelivery(data, { source: 'termination', rosterId: data.roster.id });
     setDriverTerminationMessage(data.message || `Driver terminated effective ${terminationDate}.`);
     setDriverTerminationModalOpen(false);
     setDriverTerminationConfirmed(false);
@@ -6003,6 +6009,57 @@ async function submitDriverTermination(event) {
     driverTerminationSavingRef.current = false;
     setDriverTerminationSaving(false);
   }
+}
+
+function recordDriverKernelDelivery(data, context) {
+  if (!data.driverKernel) return;
+  setDriverKernelDeliveries((entries) => [
+    ...entries.filter((entry) => entry.rosterId !== String(context.rosterId)),
+    { ...data.driverKernel, ...context, rosterId: String(context.rosterId), warning: data.warning || '', error: '' }
+  ]);
+}
+
+async function retryDriverKernelDelivery(delivery) {
+  if (driverKernelRetrySavingRef.current || !delivery.retryToken) return;
+  driverKernelRetrySavingRef.current = true;
+  setDriverKernelRetrySaving(true);
+  try {
+    const res = await authedFetch(`${API}/driver-roster/${encodeURIComponent(delivery.rosterId)}/kernel/retry`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ retryToken: delivery.retryToken })
+    });
+    const data = await res.json();
+    if (!res.ok || !data.success) throw new Error(data.error || 'Unable to retry driver setup request delivery.');
+    setDriverKernelDeliveries((entries) => entries.map((entry) => entry === delivery
+      ? { ...entry, ...data.driverKernel, error: '' } : entry));
+  } catch (error) {
+    setDriverKernelDeliveries((entries) => entries.map((entry) => entry === delivery
+      ? { ...entry, error: error.message || 'Unable to retry driver setup request delivery.' } : entry));
+  } finally {
+    driverKernelRetrySavingRef.current = false;
+    setDriverKernelRetrySaving(false);
+  }
+}
+
+function renderDriverKernelDeliveryNotices({ rosterId, candidateId, source } = {}) {
+  return driverKernelDeliveries.filter((entry) =>
+    (rosterId && entry.rosterId === String(rosterId)) ||
+    (candidateId && entry.candidateId === candidateId) ||
+    (source && entry.source === source)
+  ).map((delivery) => (
+    <div key={delivery.rosterId} className={`msg ${delivery.status === 'pending' || delivery.error ? 'error' : ''}`} role="status" aria-live="polite">
+      <p>{delivery.message}</p>
+      {delivery.warning && <p>{delivery.warning}</p>}
+      {delivery.error && <p>{delivery.error}</p>}
+      {delivery.status === 'pending' && delivery.retryToken && (
+        <button type="button" className="secondary-button" disabled={driverKernelRetrySaving}
+          onClick={() => retryDriverKernelDelivery(delivery)}>
+          {driverKernelRetrySaving ? 'Sending request...' : 'Retry request delivery'}
+        </button>
+      )}
+    </div>
+  ));
 }
 
 function getOrderDrilldownReturnLabel(snapshot = orderDrilldownReturn) {
@@ -15076,6 +15133,7 @@ function openReportLoadDetails(load) {
                 {driverTerminationMessage}
               </div>
             )}
+            {renderDriverKernelDeliveryNotices({ rosterId: roster.id })}
             {driverRosterEditing && roster.id ? (
               <DriverRosterEditor key={roster.id} itemId={roster.id} api={API} authedFetch={authedFetch}
                 onSaved={applyDriverRosterEditToClient} onCancel={cancelDriverRosterEdit}
@@ -19153,6 +19211,7 @@ function openReportLoadDetails(load) {
     setDriverRosterPortCandidate(candidate);
     setDriverRosterPortDraft(createRecruitingDriverRosterPortDraft(candidate));
     setDriverRosterPortError('');
+    setDriverRosterPortNeedsReload(false);
     setDriverRosterPortModalOpen(true);
   }
 
@@ -19199,6 +19258,7 @@ function openReportLoadDetails(load) {
   }
 
   async function submitRecruitingDriverRosterPort() {
+    if (driverRosterPortSavingRef.current || driverRosterPortNeedsReload) return;
     const candidateId = driverRosterPortCandidate?.candidateId || selectedRecruitingProfile?.candidate?.candidateId;
     if (!candidateId) return;
 
@@ -19216,6 +19276,10 @@ function openReportLoadDetails(load) {
       setDriverRosterPortError('Select the driver Function before creating the record.');
       return;
     }
+    if (!DRIVER_ROSTER_PORT_DRIVER_TYPE_OPTIONS.includes(driverRosterPortDraft.driverType)) {
+      setDriverRosterPortError('Select a Driver Type.');
+      return;
+    }
 
     const portPayload = {
       ...driverRosterPortDraft,
@@ -19224,9 +19288,11 @@ function openReportLoadDetails(load) {
       driverType: normalizeDriverRosterPortDriverType(driverRosterPortDraft.driverType)
     };
 
+    driverRosterPortSavingRef.current = true;
     setDriverRosterPortSaving(true);
     setDriverRosterPortError('');
 
+    let createResponseReceived = false;
     try {
       const res = await authedFetch(`${API}/recruiting/candidates/${encodeURIComponent(candidateId)}/driver-roster`, {
         method: 'POST',
@@ -19234,17 +19300,25 @@ function openReportLoadDetails(load) {
         body: JSON.stringify(portPayload)
       });
       const data = await res.json();
-      if (!data.success) throw new Error(data.error || 'Unable to create the Driver Roster record.');
+      createResponseReceived = true;
+      if (!res.ok || !data.success) {
+        if (data.requiresReload) setDriverRosterPortNeedsReload(true);
+        throw new Error(data.error || 'Unable to create the Driver Roster record.');
+      }
 
       if (data.candidate) updateRecruitingProfileFromResponse(data);
+      recordDriverKernelDelivery(data, { source: 'recruiting', rosterId: data.roster.id, truck: data.roster.truck, candidateId });
       setRecruitingActionMessage(data.message || 'Driver Roster record created.');
       setDriverRosterPortModalOpen(false);
       setDriverRosterPortCandidate(null);
       setDriverRosterPortDraft(createRecruitingDriverRosterPortDraft());
       await loadRecruitingDashboard({ silent: true });
     } catch (err) {
-      setDriverRosterPortError(err.message || 'Unable to create the Driver Roster record.');
+      if (!createResponseReceived) setDriverRosterPortNeedsReload(true);
+      setDriverRosterPortError(createResponseReceived ? err.message || 'Unable to create the Driver Roster record.'
+        : 'The save outcome could not be confirmed. Reload Driver Roster and check for the driver before creating another record.');
     } finally {
+      driverRosterPortSavingRef.current = false;
       setDriverRosterPortSaving(false);
     }
   }
@@ -19791,7 +19865,7 @@ function openReportLoadDetails(load) {
               <h3>Roster Setup</h3>
               <div className="driver-roster-port-grid">
                 {renderPortSelect('status', 'Status', DRIVER_ROSTER_PORT_STATUS_OPTIONS)}
-                {renderPortSelect('driverType', 'Driver Type', DRIVER_ROSTER_PORT_DRIVER_TYPE_OPTIONS)}
+                {renderPortSelect('driverType', 'Driver Type', DRIVER_ROSTER_PORT_DRIVER_TYPE_OPTIONS, { required: true, placeholder: 'Select driver type...' })}
                 {renderPortSelect('soloOrTeam', 'Function', DRIVER_FUNCTION_OPTIONS, { required: true, placeholder: 'Select function...' })}
                 {renderPortInput('startDate', 'Start Date', { type: 'date' })}
                 {renderPortInput('bolLetterPrefix', 'BOL Letter Prefix', { uppercase: true, placeholder: 'A, B, C...' })}
@@ -19847,7 +19921,7 @@ function openReportLoadDetails(load) {
               <button
                 type="button"
                 onClick={submitRecruitingDriverRosterPort}
-                disabled={driverRosterPortSaving || !String(draft.truck || '').trim() || !String(draft.tmsName || draft.operatorTeamName || '').trim()}
+                disabled={driverRosterPortSaving || driverRosterPortNeedsReload || !String(draft.truck || '').trim() || !String(draft.tmsName || draft.operatorTeamName || '').trim() || !DRIVER_ROSTER_PORT_DRIVER_TYPE_OPTIONS.includes(draft.driverType)}
               >
                 {driverRosterPortSaving ? 'Creating...' : 'Create Driver Roster Record'}
               </button>
@@ -19879,7 +19953,8 @@ function openReportLoadDetails(load) {
       ? 'Recruiting folder closed. Driver documents should now live with the driver record.'
       : 'Recruiting folder no longer active for this candidate.';
     const rosterHandoffStatus = String(candidate.rosterHandoffStatus || '').trim();
-    const linkedDriverRosterTruck = String(candidate.linkedDriveRosterTruck || '').trim();
+    const savedHandoff = driverKernelDeliveries.find((entry) => entry.candidateId === candidate.candidateId);
+    const linkedDriverRosterTruck = String(candidate.linkedDriveRosterTruck || savedHandoff?.truck || '').trim();
     const hasLinkedDriverRosterTruck = Boolean(linkedDriverRosterTruck);
     const canCreatePendingDriverRosterRecord = candidate.status === 'Qualified'
       && rosterHandoffStatus === RECRUITING_ROSTER_HANDOFF_STATUS.PENDING
@@ -19902,6 +19977,7 @@ function openReportLoadDetails(load) {
           <div className="modal-body recruiting-profile-body">
             {recruitingActionMessage && <div className="msg success-message">{recruitingActionMessage}</div>}
             {recruitingActionError && <div className="msg error">{recruitingActionError}</div>}
+            {renderDriverKernelDeliveryNotices({ candidateId: candidate.candidateId })}
 
             <section className="recruiting-profile-summary-card">
               <div className="recruiting-profile-title-block">
@@ -20267,6 +20343,7 @@ function openReportLoadDetails(load) {
         {recruitingError && <div className="msg error">{recruitingError}</div>}
         {recruitingActionMessage && !selectedRecruitingProfile && <div className="msg success-message">{recruitingActionMessage}</div>}
         {recruitingActionError && !selectedRecruitingProfile && <div className="msg error">{recruitingActionError}</div>}
+        {!selectedRecruitingProfile && renderDriverKernelDeliveryNotices({ source: 'recruiting' })}
         {recruitingProfileError && <div className="msg error">{recruitingProfileError}</div>}
 
         {(workspace || recruitingSectionOpen) && (
