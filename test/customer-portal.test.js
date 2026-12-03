@@ -14,7 +14,7 @@ const row = (id, code = 'ACCT-A', extra = {}) => ({ id, fields: { CustomerCode: 
   BOLNumber_x0028_Won_x0029_: `DEMO-${id}`, Shipment_x0020_Origin: 'Charlotte, NC', Shipment_x0020_Destination: 'Miami, FL',
   Pickup_x0020_Offer_x0020_Date: '2026-11-24T00:00:00Z', Expected_x0020_Delivery_x0020_Da: '2026-11-25T00:00:00Z', ...extra } });
 
-test('preserves business dates and applies Eastern publication hours across DST', () => {
+test('preserves business dates and converts Eastern clocks across DST', () => {
   assert.equal(businessDate('2026-11-24T00:00:00Z'), '2026-11-24');
   assert.equal(businessDate('11/24/26'), '2026-11-24');
   assert.equal(businessDate('2/30/26'), '');
@@ -226,17 +226,42 @@ test('a return is not shown as current while time off is active and does not rep
   ]);
 });
 
-test('capacity fails closed for stale publications, missing eligibility data, and closed hours', () => {
+test('capacity fails closed for stale publications and missing eligibility data', () => {
   const stale = { ...capacityRow('1', '0001'), createdDateTime: '2026-11-20T12:00:00Z' };
   assert.equal(buildPortalCapacity({ now, projected: [stale], roster: [rosterRow('1', '0001')] }).opportunities.length, 0);
   assert.equal(buildPortalCapacity({ now, projected: [capacityRow('1', '0001')], roster: [] }).opportunities.length, 0);
-  const closed = buildPortalCapacity({ now: new Date('2026-11-23T23:00:00Z') });
-  assert.equal(closed.open, false);
-  assert.deepEqual(closed.opportunities, []);
 });
 
-test('capacity HTTP reads launching points and refreshes cached returns after time-off writes', async t => {
-  t.mock.timers.enable({ apis: ['Date'], now: now.getTime() });
+test('capacity stays available around the clock, across Eastern midnight and DST transitions', () => {
+  for (const [timestamp, date] of [
+    ['2026-11-23T10:59:00Z', '2026-11-24'],
+    ['2026-11-23T11:00:00Z', '2026-11-24'],
+    ['2026-11-23T22:59:00Z', '2026-11-24'],
+    ['2026-11-23T23:00:00Z', '2026-11-24'],
+    ['2026-11-24T04:59:00Z', '2026-11-24'],
+    ['2026-11-24T05:00:00Z', '2026-11-25'],
+    ['2026-07-01T09:59:00Z', '2026-07-02'],
+    ['2026-07-01T22:00:00Z', '2026-07-02'],
+    ['2026-03-08T06:59:00Z', '2026-03-09'],
+    ['2026-03-08T07:00:00Z', '2026-03-09'],
+    ['2026-11-01T05:30:00Z', '2026-11-02'],
+    ['2026-11-01T06:30:00Z', '2026-11-02']
+  ]) {
+    const at = new Date(timestamp);
+    const projected = { ...capacityRow('1', '0001', { ProjectedEmpty: date }),
+      createdDateTime: new Date(at.getTime() - 60000).toISOString() };
+    const capacity = buildPortalCapacity({ now: at, projected: [projected], roster: [rosterRow('1', '0001')] });
+    assert.equal(capacity.open, true, timestamp);
+    assert.deepEqual(capacity.opportunities, [
+      { date, location: 'Charlotte, NC', equipment: 'Conestoga', kind: 'Projected' }
+    ], timestamp);
+    assert.equal(capacity.asOf, projected.createdDateTime, timestamp);
+    assert.equal(capacity.message, 'Availability is subject to dispatch confirmation.');
+  }
+});
+
+test('capacity HTTP loads live data after 6 PM and refreshes cached returns after time-off writes', async t => {
+  t.mock.timers.enable({ apis: ['Date'], now: Date.parse('2026-11-23T23:00:00Z') });
   const app = express();
   let launchingPoint = 'Charlotte, NC';
   let capacityReads = 0;
@@ -262,7 +287,10 @@ test('capacity HTTP reads launching points and refreshes cached returns after ti
   const load = async () => {
     const response = await fetch(endpoint);
     assert.equal(response.status, 200);
-    return response.json();
+    assert.equal(response.headers.get('cache-control'), 'no-store');
+    const payload = await response.json();
+    assert.equal(payload.open, true);
+    return payload;
   };
   assert.equal((await load()).opportunities[0].location, 'Charlotte, NC');
   launchingPoint = 'Greensboro, NC';

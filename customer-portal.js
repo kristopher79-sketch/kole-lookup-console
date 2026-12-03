@@ -203,10 +203,9 @@ function isCapacityEligible(candidate, roster, orders, timeOff, evidence, today)
 }
 
 function buildPortalCapacity({ projected = [], current = [], roster = [], orders = [], timeOff = [], evidence = {}, now = new Date() }) {
-  const { today, hour } = easternClock(now);
-  const result = { success: true, open: hour >= 6 && hour < 18, asOf: '', opportunities: [],
+  const { today } = easternClock(now);
+  const result = { success: true, open: true, asOf: '', opportunities: [],
     message: 'Availability is subject to dispatch confirmation.' };
-  if (!result.open) return { ...result, message: 'Equipment availability is published from 6:00 AM to 6:00 PM Eastern.' };
   const fresh = item => {
     const timestamp = Date.parse(item.createdDateTime || item.fields?.Created || '');
     return Number.isFinite(timestamp) && timestamp <= now.getTime() && now.getTime() - timestamp <= 24 * 60 * 60 * 1000;
@@ -398,8 +397,6 @@ function createCustomerPortalRoutes(app, deps) {
       message: active ? 'Tracking is already active. Refresh to open it.' : 'Tracking requested. Dispatch will finish setting it up.' });
   }));
   router.get('/capacity', wrap(async (req, res) => {
-    const { hour } = easternClock();
-    if (hour < 6 || hour >= 18) return res.json(buildPortalCapacity({}));
     if (capacityCache && Date.now() - capacityCache.at < 60000) return res.json(capacityCache.payload);
     if (!capacityPromise) {
       const cacheVersion = capacityCacheVersion;

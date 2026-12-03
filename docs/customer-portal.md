@@ -22,7 +22,7 @@ The separate HttpOnly, SameSite=Lax company cookie is scoped to `/api/v1/portal`
 
 ## Public capacity rules
 
-- Publication hours: 6:00 AM until 6:00 PM `America/New_York`.
+- Equipment availability is accessible 24 hours a day. Business dates use `America/New_York`; there is no overnight access cutoff. Publication freshness and eligibility rules still apply.
 - Current candidates: today's published **Available Trucks Single Line** rows. Projected candidates: the latest **Project Equipment Availability** run. Publications older than 24 hours are hidden.
 - Projected fields: `ProjectedEmpty`, `Location`, `Operator`, `Equipment`, `RunDateandTime`. `Equipment` is actually an internal truck reference; displayed equipment type comes from Driver Roster.
 - Return candidates also come directly from the live **Time Off Log** using the calendar day after `EndDate` and `LaunchingPoint`. Time off includes its end date, matching KOLE Connect's current-time-off calculation: November 25–30 yields projected availability on December 1. Returns today through seven days ahead are projected even without a posted available truck or forecast run; their publication time is when the live data was checked. Cancelled/inactive records, missing locations, and invalid dates cannot create availability.
