@@ -81,11 +81,14 @@ const rosterRow = (id, truck, extras = {}) => ({ id, fields: {
   Trucks: truck, Operator_x002f_TeamName: `Private driver ${id}`, Status: 'Active', SoloorTeam: 'Solo', TrailerType: 'Conestoga', ...extras
 } });
 
-test('public capacity deduplicates units, uses real equipment type, and drops teams and old runs', () => {
+test('public capacity includes solos and teams, deduplicates units, and drops old runs', () => {
   const capacity = buildPortalCapacity({ now, projected: [capacityRow('1', '0001'), capacityRow('2', '0002'),
-    capacityRow('3', '0003'), { ...capacityRow('4', '0004', { RunDateandTime: '11/22/26 Evening' }), createdDateTime: '2026-11-22T23:00:00Z' }],
+    capacityRow('3', '0003', { Location: 'Oklahoma City, OK' }), { ...capacityRow('4', '0004', { RunDateandTime: '11/22/26 Evening' }), createdDateTime: '2026-11-22T23:00:00Z' }],
     roster: [rosterRow('1', '0001'), rosterRow('2', '0002'), rosterRow('3', '0003', { SoloorTeam: 'Team' }), rosterRow('4', '0004')] });
-  assert.deepEqual(capacity.opportunities, [{ date: '2026-11-24', location: 'Charlotte, NC', equipment: 'Conestoga', kind: 'Projected' }]);
+  assert.deepEqual(capacity.opportunities, [
+    { date: '2026-11-24', location: 'Charlotte, NC', equipment: 'Conestoga', kind: 'Projected' },
+    { date: '2026-11-24', location: 'Oklahoma City, OK', equipment: 'Conestoga', kind: 'Projected' }
+  ]);
   const serialized = JSON.stringify(capacity);
   for (const hidden of ['0001', '0002', 'Private driver', 'truck', 'count', 'Operator']) assert.equal(serialized.includes(hidden), false);
 });
@@ -105,19 +108,21 @@ test('capacity resolves an active RGN roster record despite an inactive record f
     [{ ...expected[0], date: '2026-11-24', kind: 'Projected' }]);
   assert.deepEqual(buildPortalCapacity({ now, current, roster: [inactive] }).opportunities, []);
   assert.deepEqual(buildPortalCapacity({ now, current, roster: [active, rosterRow('duplicate', '0002')] }).opportunities, []);
-  assert.deepEqual(buildPortalCapacity({ now, current, roster: [inactive, { ...active, fields: { ...active.fields, SoloorTeam: 'Team' } }] }).opportunities, []);
+  assert.deepEqual(buildPortalCapacity({ now, current, roster: [inactive, { ...active, fields: { ...active.fields, SoloorTeam: 'Team' } }] }).opportunities, expected);
 });
 
 test('capacity excludes bookings through day seven and time off through the additional two-day buffer', () => {
-  const base = { now, projected: [capacityRow('1', '0001')], roster: [rosterRow('1', '0001')] };
-  const booking = row('40', 'ANY', { Truck_x0020_Number: '1', Pickup_x0020_Offer_x0020_Date: '2026-12-01', Expected_x0020_Delivery_x0020_Da: '2026-12-02' });
-  assert.equal(buildPortalCapacity({ ...base, orders: [booking] }).opportunities.length, 0);
-  booking.fields.Pickup_x0020_Offer_x0020_Date = '2026-12-02';
-  assert.equal(buildPortalCapacity({ ...base, orders: [booking] }).opportunities.length, 1);
-  const off = { fields: { TruckNumber: '0001', Status: 'Active', StartDate: '2026-12-03', EndDate: '2026-12-05' } };
-  assert.equal(buildPortalCapacity({ ...base, timeOff: [off] }).opportunities.length, 0);
-  off.fields.StartDate = '2026-12-04';
-  assert.equal(buildPortalCapacity({ ...base, timeOff: [off] }).opportunities.length, 1);
+  for (const SoloorTeam of ['Solo', 'Team']) {
+    const base = { now, projected: [capacityRow('1', '0001')], roster: [rosterRow('1', '0001', { SoloorTeam })] };
+    const booking = row('40', 'ANY', { Truck_x0020_Number: '1', Pickup_x0020_Offer_x0020_Date: '2026-12-01', Expected_x0020_Delivery_x0020_Da: '2026-12-02' });
+    assert.equal(buildPortalCapacity({ ...base, orders: [booking] }).opportunities.length, 0);
+    booking.fields.Pickup_x0020_Offer_x0020_Date = '2026-12-02';
+    assert.equal(buildPortalCapacity({ ...base, orders: [booking] }).opportunities.length, 1);
+    const off = { fields: { TruckNumber: '0001', Status: 'Active', StartDate: '2026-12-03', EndDate: '2026-12-05' } };
+    assert.equal(buildPortalCapacity({ ...base, timeOff: [off] }).opportunities.length, 0);
+    off.fields.StartDate = '2026-12-04';
+    assert.equal(buildPortalCapacity({ ...base, timeOff: [off] }).opportunities.length, 1);
+  }
 });
 
 const returnRow = (extra = {}) => ({ id: 'return-1', fields: {
@@ -187,6 +192,8 @@ test('published future forecasts may rely on scheduled delivery while today requ
   });
   const base = { now, roster: [rosterRow('1', '0001')], orders: [load] };
   assert.equal(buildPortalCapacity({ ...base, projected: [capacityRow('1', '0001')] }).opportunities.length, 1);
+  const team = [rosterRow('1', '0001', { SoloorTeam: 'Team' })];
+  assert.equal(buildPortalCapacity({ ...base, roster: team, projected: [capacityRow('1', '0001')] }).opportunities.length, 1);
   const overdue = { ...load, fields: { ...load.fields, Expected_x0020_Delivery_x0020_Da: '2026-11-22' } };
   assert.deepEqual(buildPortalCapacity({ ...base, orders: [overdue], projected: [capacityRow('1', '0001')] }).opportunities, []);
   for (const candidates of [
@@ -199,7 +206,7 @@ test('published future forecasts may rely on scheduled delivery while today requ
   }
 });
 
-test('return projections keep booking, other time-off, solo and unique-roster eligibility checks', () => {
+test('return projections allow solos and teams and keep booking, time-off and roster eligibility checks', () => {
   const base = { now, roster: [rosterRow('1', '0001')], timeOff: [returnRow()] };
   const booking = row('40', 'ANY', { Truck_x0020_Number: '1', Pickup_x0020_Offer_x0020_Date: '2026-12-01', Expected_x0020_Delivery_x0020_Da: '2026-12-02' });
   assert.deepEqual(buildPortalCapacity({ ...base, orders: [booking] }).opportunities, []);
@@ -207,7 +214,8 @@ test('return projections keep booking, other time-off, solo and unique-roster el
   assert.deepEqual(buildPortalCapacity({ ...base, timeOff: [...base.timeOff, otherOff] }).opportunities, []);
   otherOff.fields.StartDate = '2026-12-05';
   assert.equal(buildPortalCapacity({ ...base, timeOff: [...base.timeOff, otherOff] }).opportunities.length, 1);
-  for (const extra of [{ SoloorTeam: 'Team' }, { Status: 'Inactive' }, { TrailerType: 'Unknown' }]) {
+  assert.equal(buildPortalCapacity({ ...base, roster: [rosterRow('1', '0001', { SoloorTeam: 'Team' })] }).opportunities.length, 1);
+  for (const extra of [{ SoloorTeam: '' }, { SoloorTeam: 'Unknown' }, { Status: 'Inactive' }, { TrailerType: 'Unknown' }]) {
     assert.deepEqual(buildPortalCapacity({ ...base, roster: [rosterRow('1', '0001', extra)] }).opportunities, []);
   }
   assert.deepEqual(buildPortalCapacity({ ...base, roster: [...base.roster, rosterRow('2', '0001')] }).opportunities, []);

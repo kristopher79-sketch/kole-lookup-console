@@ -173,7 +173,7 @@ function sameOperator(truck, operator, roster) {
 }
 
 function isCapacityEligible(candidate, roster, orders, timeOff, evidence, today) {
-  if (key(roster.Status) !== 'ACTIVE' || key(roster.SoloorTeam) !== 'SOLO' || !equipmentFamily(roster.TrailerType)) return false;
+  if (key(roster.Status) !== 'ACTIVE' || !['SOLO', 'TEAM'].includes(key(roster.SoloorTeam)) || !equipmentFamily(roster.TrailerType)) return false;
   if (/new vision/i.test(text(roster.Operator_x002f_TeamName)) || truckKey(roster.Trucks) === '5550') return false;
   const bookingHorizon = addDays(candidate.date, 7);
   const timeOffHorizon = addDays(bookingHorizon, 2);
