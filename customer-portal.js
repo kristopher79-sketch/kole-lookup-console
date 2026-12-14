@@ -176,7 +176,8 @@ function isCapacityEligible(candidate, roster, orders, timeOff, evidence, today)
   if (key(roster.Status) !== 'ACTIVE' || !['SOLO', 'TEAM'].includes(key(roster.SoloorTeam)) || !equipmentFamily(roster.TrailerType)) return false;
   if (/new vision/i.test(text(roster.Operator_x002f_TeamName)) || truckKey(roster.Trucks) === '5550') return false;
   const bookingHorizon = addDays(candidate.date, 7);
-  const timeOffHorizon = addDays(bookingHorizon, 2);
+  // The availability date counts as the first of two consecutive calendar days.
+  const timeOffHorizon = addDays(candidate.date, 1);
   const isFutureProjection = candidate.kind === 'Projected' && candidate.date > today;
   const bolCounts = countBols(orders);
   for (const order of orders) {

@@ -111,17 +111,42 @@ test('capacity resolves an active RGN roster record despite an inactive record f
   assert.deepEqual(buildPortalCapacity({ now, current, roster: [inactive, { ...active, fields: { ...active.fields, SoloorTeam: 'Team' } }] }).opportunities, expected);
 });
 
-test('capacity excludes bookings through day seven and time off through the additional two-day buffer', () => {
+test('capacity checks seven days ahead for bookings and requires two calendar days free of time off', () => {
   for (const SoloorTeam of ['Solo', 'Team']) {
     const base = { now, projected: [capacityRow('1', '0001')], roster: [rosterRow('1', '0001', { SoloorTeam })] };
     const booking = row('40', 'ANY', { Truck_x0020_Number: '1', Pickup_x0020_Offer_x0020_Date: '2026-12-01', Expected_x0020_Delivery_x0020_Da: '2026-12-02' });
     assert.equal(buildPortalCapacity({ ...base, orders: [booking] }).opportunities.length, 0);
     booking.fields.Pickup_x0020_Offer_x0020_Date = '2026-12-02';
     assert.equal(buildPortalCapacity({ ...base, orders: [booking] }).opportunities.length, 1);
-    const off = { fields: { TruckNumber: '0001', Status: 'Active', StartDate: '2026-12-03', EndDate: '2026-12-05' } };
+    const off = { fields: { TruckNumber: '0001', Status: 'Active', StartDate: '2026-11-25', EndDate: '2026-12-05' } };
     assert.equal(buildPortalCapacity({ ...base, timeOff: [off] }).opportunities.length, 0);
-    off.fields.StartDate = '2026-12-04';
+    off.fields.StartDate = '2026-11-26';
     assert.equal(buildPortalCapacity({ ...base, timeOff: [off] }).opportunities.length, 1);
+  }
+});
+
+test('current availability counts today as day one and includes weekends', () => {
+  const base = {
+    now: new Date('2026-11-27T17:00:00Z'), roster: [rosterRow('1', '0001')],
+    current: [{ createdDateTime: '2026-11-27T16:00:00Z', fields: {
+      DateSent: '2026-11-27', UnitNo: '1', CurrentLocation: 'Charlotte, NC'
+    } }]
+  };
+  for (const [StartDate, expected] of [['2026-11-27', 0], ['2026-11-28', 0], ['2026-11-29', 1]]) {
+    const timeOff = [{ fields: { TruckNumber: '1', StartDate, EndDate: '2026-12-07' } }];
+    assert.equal(buildPortalCapacity({ ...base, timeOff }).opportunities.length, expected);
+  }
+});
+
+test('consecutive bookings allow a supplied projection only after the final delivery', () => {
+  const orders = [
+    row('1', 'ANY', { Truck_x0020_Number: '1', Pickup_x0020_Offer_x0020_Date: '2026-11-22', Expected_x0020_Delivery_x0020_Da: '2026-11-24' }),
+    row('2', 'ANY', { Truck_x0020_Number: '1', Pickup_x0020_Offer_x0020_Date: '2026-11-24', Expected_x0020_Delivery_x0020_Da: '2026-11-25' })
+  ];
+  const base = { now, roster: [rosterRow('1', '0001')], orders };
+  for (const [ProjectedEmpty, expected] of [['2026-11-24', 0], ['2026-11-25', 1]]) {
+    const projected = [capacityRow('1', '0001', { ProjectedEmpty })];
+    assert.equal(buildPortalCapacity({ ...base, projected }).opportunities.length, expected);
   }
 });
 
@@ -210,9 +235,9 @@ test('return projections allow solos and teams and keep booking, time-off and ro
   const base = { now, roster: [rosterRow('1', '0001')], timeOff: [returnRow()] };
   const booking = row('40', 'ANY', { Truck_x0020_Number: '1', Pickup_x0020_Offer_x0020_Date: '2026-12-01', Expected_x0020_Delivery_x0020_Da: '2026-12-02' });
   assert.deepEqual(buildPortalCapacity({ ...base, orders: [booking] }).opportunities, []);
-  const otherOff = { id: 'other-off', fields: { TruckNumber: '0001', Status: 'Active', StartDate: '2026-12-03', EndDate: '2026-12-05' } };
+  const otherOff = { id: 'other-off', fields: { TruckNumber: '0001', Status: 'Active', StartDate: '2026-11-26', EndDate: '2026-12-05' } };
   assert.deepEqual(buildPortalCapacity({ ...base, timeOff: [...base.timeOff, otherOff] }).opportunities, []);
-  otherOff.fields.StartDate = '2026-12-05';
+  otherOff.fields.StartDate = '2026-11-27';
   assert.equal(buildPortalCapacity({ ...base, timeOff: [...base.timeOff, otherOff] }).opportunities.length, 1);
   assert.equal(buildPortalCapacity({ ...base, roster: [rosterRow('1', '0001', { SoloorTeam: 'Team' })] }).opportunities.length, 1);
   for (const extra of [{ SoloorTeam: '' }, { SoloorTeam: 'Unknown' }, { Status: 'Inactive' }, { TrailerType: 'Unknown' }]) {
