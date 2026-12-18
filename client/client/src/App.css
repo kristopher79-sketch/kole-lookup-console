@@ -18040,6 +18040,8 @@ button.available-truck-distribution-summary-card:disabled {
 
 .gross-month-load-header {
   align-items: flex-start;
+  flex-direction: row;
+  overflow-wrap: anywhere;
 }
 
 .gross-month-back-link {
@@ -18048,17 +18050,136 @@ button.available-truck-distribution-summary-card:disabled {
 
 .gross-month-load-kpi-grid {
   grid-template-columns: repeat(3, minmax(0, 1fr));
+  margin-top: 0;
 }
 
-.gross-month-load-table th:nth-child(1),
-.gross-month-load-table td:nth-child(1) {
-  width: 120px;
+.gross-month-load-kpi-grid .report-kpi-card {
+  display: grid;
+  align-content: center;
+  overflow-wrap: anywhere;
 }
 
-.gross-month-load-table th:nth-child(6),
-.gross-month-load-table td:nth-child(6) {
+.report-table-wrap .gross-month-load-table {
+  min-width: 0;
+  font-variant-numeric: tabular-nums;
+  line-height: 1.45;
+}
+
+.gross-month-load-table :is(th, td) {
+  padding: 10px 8px;
   text-align: right;
-  width: 150px;
+}
+
+.gross-month-load-table :is(th, td):nth-child(-n+2) {
+  text-align: left;
+}
+
+.gross-month-load-table :is(th, td):nth-child(4) {
+  text-align: center;
+}
+
+.gross-month-load-table td[data-label] {
+  white-space: nowrap;
+}
+
+.gross-month-order {
+  width: 22%;
+  overflow-wrap: anywhere;
+}
+
+.gross-month-order .report-bol-link {
+  color: var(--kole-info);
+  font-weight: 750;
+  text-align: left;
+  text-decoration: underline;
+  overflow-wrap: anywhere;
+}
+
+.gross-month-trip div {
+  display: flex;
+  gap: 8px;
+  justify-content: space-between;
+  white-space: nowrap;
+  color: var(--kole-muted);
+}
+
+.gross-month-trip span,
+.gross-month-pay strong {
+  color: var(--kole-text);
+}
+
+.gross-month-load-table small,
+.gross-month-notes {
+  display: block;
+  font-size: 12px;
+  line-height: 1.45;
+  color: var(--kole-muted);
+}
+
+.gross-month-notes {
+  margin-top: 12px;
+  text-align: left;
+}
+
+@media (max-width: 1000px) {
+  .report-table-wrap .gross-month-load-table {
+    display: block;
+  }
+
+  .gross-month-load-table thead {
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    overflow: hidden;
+    clip-path: inset(50%);
+  }
+
+  .gross-month-load-table tbody {
+    display: grid;
+    gap: 12px;
+  }
+
+  .gross-month-load-table tr {
+    display: grid;
+    grid-template-columns: repeat(4, minmax(0, 1fr));
+    border: 1px solid var(--kole-border);
+    border-radius: 10px;
+    overflow: hidden;
+  }
+
+  .gross-month-load-table .gross-month-order,
+  .gross-month-load-table .gross-month-trip,
+  .gross-month-load-table .gross-month-pay {
+    grid-column: span 2;
+    width: auto;
+  }
+
+  .gross-month-load-table .gross-month-trip {
+    justify-self: end;
+  }
+
+  .gross-month-load-table .gross-month-pay {
+    grid-area: 2 / 3 / 3 / 5;
+  }
+
+  .gross-month-load-table td[data-label]::before {
+    content: attr(data-label);
+    display: block;
+    color: var(--kole-muted);
+    font-size: 11px;
+    white-space: normal;
+  }
+
+  .gross-month-load-table tr td[data-label] {
+    text-align: left;
+    white-space: normal;
+    overflow-wrap: anywhere;
+  }
+
+  .gross-month-load-table tr td:nth-child(n+5):not(:last-child) {
+    background: var(--kole-surface);
+    border-bottom: 0;
+  }
 }
 
 @media (max-width: 900px) {
@@ -18066,7 +18187,32 @@ button.available-truck-distribution-summary-card:disabled {
     align-items: flex-start;
     flex-direction: column;
   }
+}
 
+@media (max-width: 530px) {
+  .gross-month-load-kpi-grid {
+    grid-template-columns: 1fr 1fr;
+    gap: 6px;
+  }
+
+  .gross-month-load-kpi-grid .report-kpi-card:last-child {
+    grid-column: 1 / -1;
+  }
+
+  .gross-month-load-table tr {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+
+  .gross-month-load-table .gross-month-trip {
+    justify-self: stretch;
+  }
+
+  .gross-month-load-table .gross-month-pay {
+    grid-area: auto / span 2;
+  }
+}
+
+@media (max-width: 340px) {
   .gross-month-load-kpi-grid {
     grid-template-columns: 1fr;
   }

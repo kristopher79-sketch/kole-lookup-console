@@ -9922,6 +9922,7 @@ function openReportLoadDetails(load) {
     if (operationalNotesModalOpen) return 'Operational Notes';
     if (driverSummaryModalOpen) return 'Monthly Driver Summary';
     if (weeklySettlementModalOpen) return 'Weekly Settlement Report';
+    if (selectedGrossRevenueMonth?.month) return `${selectedGrossRevenueMonth.month.name} Loads`;
     if (grossRevenueModalOpen) return 'Gross Revenue Totals';
     if (ordersDueSettlementModalOpen) return 'Orders Due for Settlement';
     if (wonNotRegisteredModalOpen) return 'Orders Won Not Registered';
@@ -12013,6 +12014,7 @@ function openReportLoadDetails(load) {
   function openGrossRevenueMonthDetail(truck, month) {
     if (!truck || !month) return;
 
+    setError('');
     setSelectedGrossRevenueMonth({
       truck,
       month
@@ -12028,6 +12030,18 @@ function openReportLoadDetails(load) {
     const loads = getTruckMonthLoads(truck, monthNumber);
     const monthRevenue = Number(truck.monthTotals?.[monthNumber] || 0);
     const loadCount = getTruckMonthLoadCount(truck, monthNumber);
+    // Same truck and pickup month as gross (Won/TONU), even if settlement falls later.
+    // Sum only posted NetPayabletoDriver values, including zero and corrections.
+    // Keep full precision until USD display, excluding estimates and item subtotals.
+    const netLoads = loads.filter(({ DriverPayout: pay }) => pay?.basis === 'net' && pay.amount != null);
+    const netPay = netLoads.reduce((total, load) => total + load.DriverPayout.amount, 0);
+    const payColumns = [
+      ['linehaul', 'Linehaul'],
+      ['fuelSurcharge', 'Fuel surcharge'],
+      ['tarping', 'Tarping'],
+      ['additional', 'Additional']
+    ];
+    const payLabels = { net: 'Net', estimate: 'Estimated', components: 'Item subtotal' };
 
     return (
       <div className="modal-overlay report-modal-overlay gross-month-load-overlay" onClick={closeGrossRevenueMonthModal}>
@@ -12051,6 +12065,8 @@ function openReportLoadDetails(load) {
           </div>
 
           <div className="modal-body report-modal-body">
+            <RosterReportStaleNotice report={grossRevenueReport} />
+            <ReportSourceHealth report={grossRevenueReport} />
             <div className="report-kpi-grid gross-month-load-kpi-grid">
               <div className="report-kpi-card">
                 <span>Month Revenue</span>
@@ -12061,8 +12077,9 @@ function openReportLoadDetails(load) {
                 <strong>{formatReportNumber(loadCount)}</strong>
               </div>
               <div className="report-kpi-card">
-                <span>Source</span>
-                <strong>{grossRevenueReport.dataSource || 'Bid Listing'}</strong>
+                <span>Recorded net pay</span>
+                <strong>{netLoads.length ? formatReportMoney(netPay) : '—'}</strong>
+                <small>{netLoads.length} of {loadCount} {loadCount === 1 ? 'load' : 'loads'} included</small>
               </div>
             </div>
 
@@ -12073,37 +12090,68 @@ function openReportLoadDetails(load) {
               </div>
             ) : (
               <div className="report-table-wrap">
-                <table className="driver-report-table gross-month-load-table">
+                <table className="gross-month-load-table" aria-label={`${month.name} loads and driver pay`}>
                   <thead>
                     <tr>
-                      <th>BOL</th>
-                      <th>Customer</th>
-                      <th>Pickup</th>
-                      <th>Delivery</th>
-                      <th>Route</th>
-                      <th>Gross Revenue</th>
+                      <th scope="col">BOL / Customer</th>
+                      <th scope="col">Trip dates</th>
+                      <th scope="col">Gross revenue</th>
+                      <th scope="col">Settlement date</th>
+                      {payColumns.map(([key, label]) => <th key={key} scope="col">{label}</th>)}
+                      <th scope="col">Driver pay</th>
                     </tr>
                   </thead>
                   <tbody>
-                    {loads.map((load, index) => (
-                      <tr
-                        key={`${load.BOL || load.BidID || load.id || index}-${index}`}
-                        className={load.id ? 'report-clickable-row' : ''}
-                        onClick={() => openReportLoadDetails(load)}
-                        title={load.id ? 'Open full order screen' : ''}
-                      >
-                        <td>{load.BOL || '-'}</td>
-                        <td>{load.Customer || '-'}</td>
-                        <td>{load.PickupDateDisplay || formatDateOnly(load.PickupDate)}</td>
-                        <td>{formatDateOnly(load.DeliveryDate)}</td>
-                        <td>{[load.Origin, load.Destination].filter(Boolean).join(' to ') || '-'}</td>
-                        <td>{formatReportMoney(load.GrossRevenue)}</td>
-                      </tr>
-                    ))}
+                    {loads.map((load, index) => {
+                      const pay = load.DriverPayout;
+                      const missingDate = !pay ? 'Unavailable' : pay.processed === false ? 'Pending' : 'No timestamp';
+                      const order = load.BOL || load.BidID || 'View order';
+                      const route = [load.Origin, load.Destination].filter(Boolean).join(' to ');
+                      return (
+                        <tr
+                          key={`${load.SourceListId}-${load.id || index}`}
+                          onClick={load.id && !loadingDetail ? () => openReportLoadDetails(load) : undefined}
+                        >
+                          <td className="gross-month-order">
+                            {load.id ? (
+                              <button type="button" className="report-bol-link" disabled={loadingDetail}
+                                aria-label={`Open order ${order}`}>{order}</button>
+                            ) : <strong>{load.BOL || load.BidID || '—'}</strong>}
+                            <div>{load.Customer || '—'}</div>
+                            {load.Operator && load.Operator !== truck.operator && <small>{load.Operator}</small>}
+                            {route && <small>{route}</small>}
+                          </td>
+                          <td className="gross-month-trip">
+                            <div>Pickup <span>{load.PickupDateDisplay || formatDateOnly(load.PickupDate)}</span></div>
+                            <div>Delivery <span>{load.DeliveryDateDisplay || formatDateOnly(load.DeliveryDate)}</span></div>
+                          </td>
+                          <td data-label="Gross revenue">{formatReportMoney(load.GrossRevenue)}</td>
+                          <td data-label="Settlement date">
+                            {pay?.settlementDate ? formatDateOnly(pay.settlementDate) : missingDate}
+                            {pay?.settlementDate && pay.processed === false && <small>Unprocessed</small>}
+                          </td>
+                          {payColumns.map(([key, label]) => (
+                            <td key={key} data-label={label}>{formatMoney(pay?.[key])}</td>
+                          ))}
+                          <td data-label="Driver pay" className="gross-month-pay">
+                            <strong>{formatMoney(pay?.amount)}</strong>
+                            <small>{payLabels[pay?.basis] || 'Not recorded'}</small>
+                          </td>
+                        </tr>
+                      );
+                    })}
                   </tbody>
                 </table>
               </div>
             )}
+            <div className="gross-month-notes" role="status">
+              {loadingDetail && <p>Opening order…</p>}
+              {error && <p>Unable to open the order. Please try again.</p>}
+              {loads.length > 0 && (
+                <p>Paperwork received by Thursday at noon Eastern settles the following Wednesday. Later submissions roll to the next week.</p>
+              )}
+              <p>Source · {grossRevenueReport.dataSource || 'Bid Listing'}</p>
+            </div>
           </div>
         </div>
       </div>
@@ -24014,8 +24062,8 @@ function openReportLoadDetails(load) {
         </div>
       )}
 
-      <GrossRevenueDriverDetailModal />
-      <GrossRevenueMonthLoadModal />
+      {!selected && <GrossRevenueDriverDetailModal />}
+      {!selected && <GrossRevenueMonthLoadModal />}
 
       {yearlyProjectionModalOpen && yearlyProjectionReport && (
         <div className="modal-overlay report-modal-overlay" onClick={closeYearlyRevenueProjectionModal}>

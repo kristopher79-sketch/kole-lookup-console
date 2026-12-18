@@ -8184,7 +8184,69 @@ function getGrossRevenueFieldSelect(includeAdminFee = false) {
   return fields.join(',');
 }
 
-function getGrossRevenueReportItem(item, sourceList) {
+// The projection uses the same revenue math but doesn't need driver pay or route data.
+function getGrossRevenueLoadFieldSelect(sourceList) {
+  return [
+    getGrossRevenueFieldSelect(sourceList.label === 'Bid Listing'),
+    'Shipment_x0020_Origin', 'Shipment_x0020_Destination',
+    'Processed', 'FinalSettleSent', 'PpwrkSubmitted', 'PpwrkSubmittedTime',
+    'LinehaulDriverPay', 'FuelSurchargeDriverPay', 'TarpingDriverPay',
+    'AdditionalDriverPay', 'NetPayabletoDriver', 'EstimatedDriverPay'
+  ].join(',');
+}
+
+function getGrossRevenueSettlementDate(fields) {
+  // Match Weekly Settlement's main window, including exactly noon Eastern.
+  // The comparable encodes Eastern wall-clock parts, so DST cannot move the cutoff.
+  const submitted = parsePaperworkSubmittedTimestamp(fields.PpwrkSubmitted, fields.PpwrkSubmittedTime);
+  if (!submitted) return '';
+  const day = new Date(submitted.comparable);
+  const parts = { year: day.getUTCFullYear(), month: day.getUTCMonth() + 1, day: day.getUTCDate() };
+  if (formatIsoDateParts(parts) !== submitted.isoDate) return '';
+  let daysToThursday = (4 - day.getUTCDay() + 7) % 7;
+  if (daysToThursday === 0 && submitted.comparable > getEasternComparableFromDateParts(parts, 12)) {
+    daysToThursday = 7;
+  }
+  return formatIsoDateParts(getPayrollDatePartsFromCutoff(addDaysToDateParts(parts, daysToThursday)));
+}
+
+function getGrossRevenuePayout(fields) {
+  const money = (value) => parseContractNumber(String(value ?? '').trim());
+  const linehaul = money(fields.LinehaulDriverPay);
+  const fuelSurcharge = money(fields.FuelSurchargeDriverPay);
+  const tarping = money(fields.TarpingDriverPay);
+  const additional = money(fields.AdditionalDriverPay);
+  const components = [linehaul, fuelSurcharge, tarping, additional].filter((value) => value !== null);
+  const net = money(fields.NetPayabletoDriver);
+  const estimate = money(fields.EstimatedDriverPay);
+  const processed = fields.Processed == null && fields.FinalSettleSent == null
+    ? null
+    : isOrderEditSettled(fields);
+
+  // A component subtotal or an estimate must never count as a posted net.
+  let amount = null;
+  let basis = '';
+  if (processed && net !== null) {
+    amount = net;
+    basis = 'net';
+  } else if (!processed && (estimate ?? net) !== null) {
+    amount = estimate ?? net;
+    basis = 'estimate';
+  } else if (components.length) {
+    amount = components.reduce((sum, value) => sum + value, 0);
+    basis = 'components';
+  } else if (estimate !== null) {
+    amount = estimate;
+    basis = 'estimate';
+  }
+
+  return {
+    linehaul, fuelSurcharge, tarping, additional, amount, basis, processed,
+    settlementDate: getGrossRevenueSettlementDate(fields)
+  };
+}
+
+function getGrossRevenueReportItem(item, sourceList, includePayout = true) {
   const f = item.fields || {};
   const truck = getChoiceValue(f.Truck_x0020_Number || f['Truck_x0020_Number/Value'] || '');
   const operatorTeam = getChoiceValue(f.Operator_x002f_Team || f['Operator_x002f_Team/Value'] || '');
@@ -8207,6 +8269,12 @@ function getGrossRevenueReportItem(item, sourceList) {
     PickupDate: f.Pickup_x0020_Offer_x0020_Date || '',
     DeliveryDate: f.Expected_x0020_Delivery_x0020_Da || '',
     PickupDateDisplay: formatShortDate(f.Pickup_x0020_Offer_x0020_Date),
+    ...(includePayout && {
+      Origin: f.Shipment_x0020_Origin || '',
+      Destination: f.Shipment_x0020_Destination || '',
+      DeliveryDateDisplay: formatShortDate(f.Expected_x0020_Delivery_x0020_Da),
+      DriverPayout: getGrossRevenuePayout(f)
+    }),
     QuotedTotal: quotedTotal,
     AdminFees: adminFees,
     PermitsEscortFees: permitsEscortFees,
@@ -8214,7 +8282,7 @@ function getGrossRevenueReportItem(item, sourceList) {
   };
 }
 
-function buildGrossRevenueTotalsResponse(items, sourceList, year, rosterByTruck = new Map()) {
+function buildGrossRevenueTotalsResponse(items, sourceList, year, rosterByTruck = new Map(), includePayout = true) {
   const monthNames = Array.from({ length: 12 }, (_, index) => getMonthName(index + 1));
   const monthKeys = monthNames.map((name, index) => ({
     month: index + 1,
@@ -8252,7 +8320,7 @@ function buildGrossRevenueTotalsResponse(items, sourceList, year, rosterByTruck 
   }
 
   const targetItems = items
-    .map((item) => getGrossRevenueReportItem(item, getBidReportItemSourceList(item, sourceList)))
+    .map((item) => getGrossRevenueReportItem(item, getBidReportItemSourceList(item, sourceList), includePayout))
     .filter((record) => {
       const pickup = getUtcYearMonth(record.PickupDate);
       if (!pickup) return false;
@@ -8640,7 +8708,7 @@ function getRevenueProjectionLoads(items = [], sourceList = {}, year) {
   const selectedYear = Number(year);
 
   return (items || [])
-    .map((item) => getGrossRevenueReportItem(item, getBidReportItemSourceList(item, sourceList)))
+    .map((item) => getGrossRevenueReportItem(item, getBidReportItemSourceList(item, sourceList), false))
     .map((load) => {
       const pickup = getProjectionDateYearMonth(load.PickupDate);
       const deliveryDate = normalizeProjectionDateOnly(load.DeliveryDate) || pickup?.date || '';
@@ -8883,7 +8951,7 @@ function buildYearlyRevenueProjectionResponse(items, sourceList, year, rosterIte
     }
   });
 
-  const grossReport = buildGrossRevenueTotalsResponse(items, sourceList, year, rosterByTruck);
+  const grossReport = buildGrossRevenueTotalsResponse(items, sourceList, year, rosterByTruck, false);
   const months = grossReport.months || [];
   const monthlyTotalsByNumber = grossReport.totals?.monthlyTotals || {};
   const monthlyLoadCountsByNumber = grossReport.totals?.monthlyLoadCounts || {};
@@ -16216,11 +16284,7 @@ app.get('/reports/gross-revenue-totals', requireLookupAccess, withHeavyWorkload(
     }
     const sourceList = buildBidReportSourceSummary(sourceLists, year);
 
-    const bidBundle = await getBidReportItemsFromSources(
-      token,
-      sourceLists,
-      (bidSourceList) => getGrossRevenueFieldSelect(bidSourceList.label === 'Bid Listing')
-    );
+    const bidBundle = await getBidReportItemsFromSources(token, sourceLists, getGrossRevenueLoadFieldSelect);
 
     const rosterByTruck = await getDriverRosterByTruck(token);
 
@@ -16229,15 +16293,13 @@ app.get('/reports/gross-revenue-totals', requireLookupAccess, withHeavyWorkload(
       sourceLists: sourceList.sources,
       sourceRecordsScanned: bidBundle.scannedRecords,
       duplicateRecordsRemoved: bidBundle.duplicateRecordsRemoved,
-      sourceWarnings: bidBundle.sourceWarnings,
-      failedLists: bidBundle.failedLists
+      sourceWarnings: bidBundle.sourceWarnings.map(({ SourceList, warning }) => ({ SourceList, warning })),
+      failedLists: bidBundle.failedLists.map(({ SourceList }) => ({ SourceList, error: 'Could not load this source.' }))
     });
-  } catch (error) {
-    console.error(error);
-
+  } catch {
     res.status(500).json({
       success: false,
-      error: error.message || 'Unable to load Gross Revenue Totals.'
+      error: 'Unable to load Gross Revenue Totals.'
     });
   }
 }));
