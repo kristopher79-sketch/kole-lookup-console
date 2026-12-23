@@ -309,6 +309,7 @@ function getLookupTokenFromRequest(req) {
 }
 
 function getHeavyWorkloadKind(req) {
+  if (req.path === '/operations/photo-lock') return 'history';
   if (String(req.method || '').toUpperCase() === 'POST' &&
       ['/quote-engine/recommendation', '/quote-engine/publish'].includes(req.path)) return 'quote';
   if (String(req.method || '').toUpperCase() !== 'GET') return '';
@@ -1320,7 +1321,7 @@ async function getLoadPaperworkRootFolder(token) {
   return cachedLoadPaperworkRootFolder;
 }
 
-async function getLoadPaperworkOrder(token, orderIdValue, sourceListIdValue) {
+async function getLoadPaperworkOrder(token, orderIdValue, sourceListIdValue, photoStop = '') {
   const orderId = String(orderIdValue || '').trim();
   const sourceListId = String(sourceListIdValue || '').trim();
 
@@ -1343,7 +1344,9 @@ async function getLoadPaperworkOrder(token, orderIdValue, sourceListIdValue) {
     );
   }
 
+  const stopField = photoStop === 'pickup' ? 'Pickup_x0020_Offer_x0020_Date' : 'Expected_x0020_Delivery_x0020_Da';
   const fields = [
+    ...(photoStop ? ['Status', 'Processed', 'FinalSettleSent', stopField] : []),
     'BOLNumber_x0028_Won_x0029_',
     'BidID',
     'Operator_x002f_Team',
@@ -1358,6 +1361,9 @@ async function getLoadPaperworkOrder(token, orderIdValue, sourceListIdValue) {
       `/items/${encodeURIComponent(orderId)}?$select=id&$expand=fields($select=${fields})`
   );
   const itemFields = item.fields || {};
+  if (photoStop && (sourceList.label !== 'Bid Listing' || isOrderEditSettled(itemFields) ||
+      normalizeText(itemFields.Status) !== 'won' ||
+      normalizeEasternDateOnly(itemFields[stopField]) !== formatEasternDate())) return null;
 
   return {
     id: String(item.id || orderId),
@@ -14604,8 +14610,7 @@ const DELIVERY_PHOTO_CONVERSION_EXTENSIONS = /\.(?:heic|heif|tiff?)$/i;
 const DELIVERY_PHOTO_CONTENT_TYPES = /^image\/(?:jpeg|png|webp|gif|bmp|x-ms-bmp|avif)(?:;|$)/i;
 const deliveryPhotoManifests = new Map();
 
-async function getDeliveryPhotoManifest(token, orderId, sourceListId) {
-  const order = await getLoadPaperworkOrder(token, orderId, sourceListId);
+async function getOrderPhotoFolders(token, order) {
   const candidateDrivers = uniqueNonEmpty([order.TMSName, order.Driver]);
   if (!order.BOL || !candidateDrivers.length) return [];
 
@@ -14628,6 +14633,13 @@ async function getDeliveryPhotoManifest(token, orderId, sourceListId) {
   if (!match) return [];
 
   const folders = await getAllChildrenFromFolder(token, driveId, match.loadFolder.id);
+  return folders;
+}
+
+async function getDeliveryPhotoManifest(token, orderId, sourceListId) {
+  const order = await getLoadPaperworkOrder(token, orderId, sourceListId);
+  const driveId = process.env.DISPATCH_ONEDRIVE_ID;
+  const folders = await getOrderPhotoFolders(token, order);
   const deliveryFolder = findUploadTypeFolder(folders.filter((item) => !/\bpick[\s-]*up\b/i.test(item.name)), 'delivery');
   if (!deliveryFolder) return [];
 
@@ -14645,6 +14657,60 @@ function getDeliveryPhotoRequest(req) {
   }
   return { orderId, sourceListId, key: `${sourceListId.toLowerCase()}:${orderId}` };
 }
+
+async function handleOperationPhotoLock(req, res) {
+  res.set('Cache-Control', 'no-store');
+  const { stop, version } = req.query;
+  const deleting = req.method === 'DELETE';
+  if (!['pickup', 'delivery'].includes(stop) ||
+      (deleting && (typeof version !== 'string' || !/^[a-f0-9]{64}$/.test(version)))) {
+    return res.status(400).json({ success: false, error: 'Invalid photo lock request.' });
+  }
+
+  const unlocked = () => res.json({ success: true, version: null });
+  const changed = () => res.status(409).json({ success: false, error: 'Photo lock changed. Check again.' });
+  try {
+    const { orderId, sourceListId } = getDeliveryPhotoRequest(req);
+    const token = await getGraphToken();
+    const order = await getLoadPaperworkOrder(token, orderId, sourceListId, stop);
+    if (!order) return deleting ? changed() : res.json({ success: true, readOnly: true });
+    const folders = await getOrderPhotoFolders(token, order);
+    const folder = folders.find(item => item.folder && item.name.toLowerCase() === stop);
+    if (!folder) return deleting ? changed() : unlocked();
+
+    const drive = encodeURIComponent(process.env.DISPATCH_ONEDRIVE_ID);
+    const base = `https://graph.microsoft.com/v1.0/drives/${drive}/items`;
+    // Read only the marker's metadata, even in folders containing hundreds of photos.
+    const marker = await graphGet(token,
+      `${base}/${encodeURIComponent(folder.id)}:/locked.txt?$select=id,name,file,eTag`
+    ).catch(error => {
+      if (error.graphStatus === 404) return null;
+      throw error;
+    });
+    if (!marker || !marker.file) return unlocked();
+    if (!marker.id || !marker.eTag || marker.name.toLowerCase() !== 'locked.txt') return changed();
+    const current = crypto.createHash('sha256')
+      .update(JSON.stringify([orderId, order.BOL, stop, folder.id, marker.id, marker.eTag])).digest('hex');
+    if (!deleting) return res.json({ success: true, version: current });
+    if (version !== current) return changed();
+
+    // A second dispatcher or a new upload may have replaced the marker since the check.
+    const response = await fetchWithTimeoutAndRetry(`${base}/${encodeURIComponent(marker.id)}`, {
+      method: 'DELETE',
+      headers: { Authorization: `Bearer ${token}`, 'If-Match': marker.eTag }
+    }, { maxRetries: 0 });
+    if (response.status === 412) return changed();
+    if (response.status === 404) return unlocked();
+    if (!response.ok) throw new Error('Photo lock deletion failed.');
+    return res.json({ success: true, version: null, deleted: true });
+  } catch (error) {
+    const status = error.code === 'DELIVERY_PHOTO_INVALID_ORDER' ? 400 : 502;
+    return res.status(status).json({ success: false, error: 'Unable to verify the photo lock.' });
+  }
+}
+
+app.get('/operations/photo-lock', requireLookupAccess, withHeavyWorkload(handleOperationPhotoLock));
+app.delete('/operations/photo-lock', requireLookupAccess, withHeavyWorkload(handleOperationPhotoLock));
 
 function sendDeliveryPhotoError(res, error) {
   const status = Number(error?.statusCode);

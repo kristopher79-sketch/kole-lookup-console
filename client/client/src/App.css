@@ -3060,6 +3060,21 @@ tbody tr:hover {
 .operations-table-wrap table {
   min-width: 900px;
 }
+
+.operation-photo-lock {
+  display: inline-flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px;
+  font-size: 0.8rem;
+}
+
+.operation-photo-lock button {
+  padding: 5px 9px;
+  font-size: inherit;
+  white-space: nowrap;
+}
+
 .operations-panel h2,
 .operations-panel h3 {
   color: #d4a017;

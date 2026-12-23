@@ -1598,6 +1598,64 @@ function getDriverHistoryTruckFromCard(card) {
 }
 
 
+function OperationPhotoLock({ record, stop, authedFetch }) {
+  const [result, setResult] = useState(null);
+  const deleting = result?.state === 'deleting';
+  const query = new URLSearchParams({ orderId: record.id, sourceListId: record.SourceListId, stop });
+  const url = `${API}/operations/photo-lock?${query}`;
+  const readLock = useEffectEvent(async (signal) => {
+    try {
+      const response = await authedFetch(url, { signal });
+      const data = await response.json();
+      if (!response.ok || !data.success) throw new Error();
+      if (!signal.aborted) setResult({ record, state: data.readOnly ? 'Read only' : 'ready', version: data.version });
+    } catch {
+      if (!signal.aborted) setResult({ record, state: 'Check failed' });
+    }
+  });
+
+  useEffect(() => {
+    if (deleting || result?.record === record) return;
+    const controller = new AbortController();
+    const timer = setTimeout(() => readLock(controller.signal), 100);
+    return () => {
+      clearTimeout(timer);
+      controller.abort();
+    };
+  }, [record, url, deleting, result?.record]);
+
+  async function deleteLock() {
+    setResult({ record, state: 'deleting' });
+    try {
+      const response = await authedFetch(`${url}&version=${result.version}`, { method: 'DELETE' });
+      const data = await response.json();
+      if (!response.ok || !data.success) {
+        setResult({ record, state: response.status === 409 ? 'Lock changed' : 'Delete failed' });
+        return;
+      }
+      setResult({ record, state: data.deleted ? 'Lock deleted' : 'No lock' });
+    } catch {
+      setResult({ record, state: 'Delete unconfirmed' });
+    }
+  }
+
+  const state = deleting ? 'Deleting…' : result?.record === record ? result.state : 'Checking…';
+  const canRetry = ['Check failed', 'Lock changed', 'Delete failed', 'Delete unconfirmed'].includes(state);
+  return (
+    <span className="operation-photo-lock" aria-live="polite">
+      {state === 'ready' && result.version ? (
+        <button type="button" title={`Delete ${stop}/locked.txt to allow another photo alert`}
+          aria-label={`Delete Locked for ${record.BOL} ${stop} photos`}
+          onClick={event => { event.stopPropagation(); deleteLock(); }}>Delete Locked</button>
+      ) : state === 'ready' ? 'No lock' : state}
+      {canRetry && <button type="button" onClick={event => {
+        event.stopPropagation();
+        setResult(null);
+      }}>Recheck</button>}
+    </span>
+  );
+}
+
 export default function App() {
   const [accessToken, setAccessToken] = useState(() => lookupTokenStorage.restore());
   const [password, setPassword] = useState('');
@@ -10763,7 +10821,7 @@ function openReportLoadDetails(load) {
     );
   }
 
-  function OperationOrderCard({ record, index, variant }) {
+  function renderOperationOrderCard(record, index, variant) {
     const showPickupEvidence = variant === 'loadingToday';
     const showDeliveryEvidence = variant === 'deliveringToday';
     const showDeliveryStatus = variant === 'deliveringToday';
@@ -10775,11 +10833,12 @@ function openReportLoadDetails(load) {
 
     return (
       <article
-        key={`${variant}-${record.id || index}`}
+        key={`${variant}-${record.SourceListId}-${record.id || index}`}
         className={`order-card operations-order-card operations-order-card-${variant}`.trim()}
         onClick={() => loadDetails(record.id, 'basic', record.SourceListId)}
         tabIndex={0}
         onKeyDown={(event) => {
+          if (event.target !== event.currentTarget) return;
           if (event.key === 'Enter' || event.key === ' ') {
             event.preventDefault();
             loadDetails(record.id, 'basic', record.SourceListId);
@@ -10838,6 +10897,9 @@ function openReportLoadDetails(load) {
           <OrderCardField label="Origin" value={record.Origin} />
           <OrderCardField label="Destination" value={record.Destination} />
         </div>
+        {(showPickupEvidence || showDeliveryEvidence) && (
+          <div>Photos <OperationPhotoLock record={record} stop={showPickupEvidence ? 'pickup' : 'delivery'} authedFetch={authedFetch} /></div>
+        )}
       </article>
     );
   }
@@ -23545,9 +23607,7 @@ function openReportLoadDetails(load) {
         onOpenRecord={(record) => loadDetails(record.id, 'basic', record.SourceListId)}
         formatSummaryDate={formatDateOnly}
         renderArrival={(record, stop) => <ArrivalDot record={record} stop={stop} />}
-        renderRecord={(record, index, variant) => (
-          <OperationOrderCard key={`${record.SourceListId || 'current'}-${record.id || index}`} record={record} index={index} variant={variant} />
-        )}
+        renderRecord={renderOperationOrderCard}
       >
       <div className="search-card order-search-card">
         <div className="search-bar order-search-bar">
@@ -23704,7 +23764,7 @@ function openReportLoadDetails(load) {
           ) : showOrderCards ? (
             <div className="order-card-grid operations-order-card-grid">
               {operationsData.activeToday.map((r, i) => (
-                <OperationOrderCard key={`active-card-${r.id || i}`} record={r} index={i} variant="activeToday" />
+                renderOperationOrderCard(r, i, 'activeToday')
               ))}
             </div>
           ) : (
@@ -23762,7 +23822,7 @@ function openReportLoadDetails(load) {
           ) : showOrderCards ? (
             <div className="order-card-grid operations-order-card-grid">
               {operationsData.loadingToday.map((r, i) => (
-                <OperationOrderCard key={`loading-card-${r.id || i}`} record={r} index={i} variant="loadingToday" />
+                renderOperationOrderCard(r, i, 'loadingToday')
               ))}
             </div>
           ) : (
@@ -23776,6 +23836,7 @@ function openReportLoadDetails(load) {
                     <th>Origin</th>
                     <th>Destination</th>
                     <th>Pickup</th>
+                    <th>Photos</th>
                   </tr>
                 </thead>
 
@@ -23794,6 +23855,7 @@ function openReportLoadDetails(load) {
                       <td>{r.Origin || '-'}</td>
                       <td>{r.Destination || '-'}</td>
                       <td>{formatDateOnly(r.PickupDate)}</td>
+                      <td><OperationPhotoLock record={r} stop="pickup" authedFetch={authedFetch} /></td>
                     </tr>
                   ))}
                 </tbody>
@@ -23810,7 +23872,7 @@ function openReportLoadDetails(load) {
           ) : showOrderCards ? (
             <div className="order-card-grid operations-order-card-grid">
               {operationsData.deliveringToday.map((r, i) => (
-                <OperationOrderCard key={`delivering-card-${r.id || i}`} record={r} index={i} variant="deliveringToday" />
+                renderOperationOrderCard(r, i, 'deliveringToday')
               ))}
             </div>
           ) : (
@@ -23825,6 +23887,7 @@ function openReportLoadDetails(load) {
                     <th>Origin</th>
                     <th>Destination</th>
                     <th>Delivery</th>
+                    <th>Photos</th>
                   </tr>
                 </thead>
 
@@ -23844,6 +23907,7 @@ function openReportLoadDetails(load) {
                       <td>{r.Origin || '-'}</td>
                       <td>{r.Destination || '-'}</td>
                       <td>{formatDateOnly(r.DeliveryDate)}</td>
+                      <td><OperationPhotoLock record={r} stop="delivery" authedFetch={authedFetch} /></td>
                     </tr>
                   ))}
                 </tbody>
@@ -23871,7 +23935,7 @@ function openReportLoadDetails(load) {
             ) : showOrderCards ? (
               <div className="order-card-grid operations-order-card-grid">
                 {operationsData.loadingNext7.map((r, i) => (
-                  <OperationOrderCard key={`next7-card-${r.id || i}`} record={r} index={i} variant="loadingNext7" />
+                  renderOperationOrderCard(r, i, 'loadingNext7')
                 ))}
               </div>
             ) : (
