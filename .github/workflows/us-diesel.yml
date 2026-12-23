@@ -36,6 +36,7 @@ jobs:
           def fred():
               row = list(csv.DictReader(get('https://fred.stlouisfed.org/graph/fredgraph.csv?id=GASDESW').splitlines()))[-1]
               return row['observation_date'], row['GASDESW']
+          pending = False
           for source in (eia, fred):
               try:
                   date, value = source()
@@ -49,6 +50,7 @@ jobs:
                   print(source.__name__, date, price)
                   if date == prev['period']:
                       if (today-day).days >= 7:
+                          pending = True
                           continue
                       break
                   payload = {'response':{'data':[{'period':date,'series':series,'value':price}]}}
@@ -58,5 +60,8 @@ jobs:
               except (OSError, ValueError, KeyError, TypeError, IndexError) as err:
                   print(source.__name__,type(err).__name__,str(err)[:100])
           else:
+              if pending and today.weekday() == 1 and dt.datetime.now(dt.timezone.utc).hour < 18:
+                  print('Awaiting Tuesday publication. Will check again this afternoon.')
+                  raise SystemExit(0)
               raise SystemExit('No new verified observation available. Check EIA publication or source access.')
           PY
