@@ -1598,48 +1598,54 @@ function getDriverHistoryTruckFromCard(card) {
 }
 
 
-function OperationPhotoLock({ record, stop, authedFetch }) {
+function OperationPhotoLock({ record, stop, authedFetch, refreshId }) {
   const [result, setResult] = useState(null);
-  const deleting = result?.state === 'deleting';
   const query = new URLSearchParams({ orderId: record.id, sourceListId: record.SourceListId, stop });
   const url = `${API}/operations/photo-lock?${query}`;
+  const scope = JSON.stringify([url, record.BOL, record.Driver, record.IsSettled,
+    stop === 'pickup' ? record.PickupDate : record.DeliveryDate]);
+  const current = result?.scope === scope ? result : null;
+  const deleting = current?.state === 'deleting';
+  // Automatic refresh replaces row objects. Keep confirmed locks until a click or manual refresh.
+  const needsCheck = !deleting && (!current || current.refreshId !== refreshId ||
+    (!current.version && current.record !== record));
   const readLock = useEffectEvent(async (signal) => {
     try {
       const response = await authedFetch(url, { signal });
       const data = await response.json();
       if (!response.ok || !data.success) throw new Error();
-      if (!signal.aborted) setResult({ record, state: data.readOnly ? 'Read only' : 'ready', version: data.version });
+      if (!signal.aborted) setResult({ scope, refreshId, record, state: data.readOnly ? 'Read only' : 'ready', version: data.version });
     } catch {
-      if (!signal.aborted) setResult({ record, state: 'Check failed' });
+      if (!signal.aborted) setResult({ scope, refreshId, record, state: 'Check failed' });
     }
   });
 
   useEffect(() => {
-    if (deleting || result?.record === record) return;
+    if (!needsCheck) return;
     const controller = new AbortController();
     const timer = setTimeout(() => readLock(controller.signal), 100);
     return () => {
       clearTimeout(timer);
       controller.abort();
     };
-  }, [record, url, deleting, result?.record]);
+  }, [record, scope, refreshId, needsCheck]);
 
   async function deleteLock() {
-    setResult({ record, state: 'deleting' });
+    setResult({ scope, refreshId, record, state: 'deleting' });
     try {
       const response = await authedFetch(`${url}&version=${result.version}`, { method: 'DELETE' });
       const data = await response.json();
       if (!response.ok || !data.success) {
-        setResult({ record, state: response.status === 409 ? 'Lock changed' : 'Delete failed' });
+        setResult({ scope, refreshId, record, state: response.status === 409 ? 'Lock changed' : 'Delete failed' });
         return;
       }
-      setResult({ record, state: data.deleted ? 'Lock deleted' : 'No lock' });
+      setResult({ scope, refreshId, record, state: data.deleted ? 'Lock deleted' : 'No lock' });
     } catch {
-      setResult({ record, state: 'Delete unconfirmed' });
+      setResult({ scope, refreshId, record, state: 'Delete unconfirmed' });
     }
   }
 
-  const state = deleting ? 'Deleting…' : result?.record === record ? result.state : 'Checking…';
+  const state = deleting ? 'Deleting…' : current?.state;
   const canRetry = ['Check failed', 'Lock changed', 'Delete failed', 'Delete unconfirmed'].includes(state);
   return (
     <span className="operation-photo-lock" aria-live="polite">
@@ -1771,6 +1777,7 @@ export default function App() {
   const contractLaneBookingSubmittingRef = useRef(false);
   const contractLanePricingControllerRef = useRef(null);
   const [operationsData, setOperationsData] = useState(null);
+  const [photoLockRefreshId, setPhotoLockRefreshId] = useState(0);
   const [operationsLoading, setOperationsLoading] = useState(false);
   const [operationsError, setOperationsError] = useState('');
   const [driverPositionsData, setDriverPositionsData] = useState(null);
@@ -4891,6 +4898,7 @@ async function loadOperationsDashboard(options = {}) {
     }
 
     setOperationsData(data);
+    if (options.refreshPhotoLocks) setPhotoLockRefreshId(value => value + 1);
     return true;
   } catch (err) {
     setOperationsError(err.message);
@@ -5766,7 +5774,7 @@ function openUploadDigestOrder(record, event) {
 }
 
 async function refreshOperationsAndTracking() {
-  const operationsRefresh = loadOperationsDashboard({ forceRefresh: true });
+  const operationsRefresh = loadOperationsDashboard({ forceRefresh: true, refreshPhotoLocks: true });
 
   loadDriverPositions({ forceRefresh: true });
   loadUploadDigest(uploadDigestDate);
@@ -10898,7 +10906,7 @@ function openReportLoadDetails(load) {
           <OrderCardField label="Destination" value={record.Destination} />
         </div>
         {(showPickupEvidence || showDeliveryEvidence) && (
-          <div>Photos <OperationPhotoLock record={record} stop={showPickupEvidence ? 'pickup' : 'delivery'} authedFetch={authedFetch} /></div>
+          <div>Photos <OperationPhotoLock record={record} stop={showPickupEvidence ? 'pickup' : 'delivery'} authedFetch={authedFetch} refreshId={photoLockRefreshId} /></div>
         )}
       </article>
     );
@@ -23855,7 +23863,7 @@ function openReportLoadDetails(load) {
                       <td>{r.Origin || '-'}</td>
                       <td>{r.Destination || '-'}</td>
                       <td>{formatDateOnly(r.PickupDate)}</td>
-                      <td><OperationPhotoLock record={r} stop="pickup" authedFetch={authedFetch} /></td>
+                      <td><OperationPhotoLock record={r} stop="pickup" authedFetch={authedFetch} refreshId={photoLockRefreshId} /></td>
                     </tr>
                   ))}
                 </tbody>
@@ -23907,7 +23915,7 @@ function openReportLoadDetails(load) {
                       <td>{r.Origin || '-'}</td>
                       <td>{r.Destination || '-'}</td>
                       <td>{formatDateOnly(r.DeliveryDate)}</td>
-                      <td><OperationPhotoLock record={r} stop="delivery" authedFetch={authedFetch} /></td>
+                      <td><OperationPhotoLock record={r} stop="delivery" authedFetch={authedFetch} refreshId={photoLockRefreshId} /></td>
                     </tr>
                   ))}
                 </tbody>
