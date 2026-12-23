@@ -1,0 +1,62 @@
+name: Weekly US diesel
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/us-diesel.yml']
+  schedule:
+    - cron: '17 13,14,15,18,22 * * 2-5'
+permissions:
+  contents: write
+concurrency: weekly-us-diesel
+jobs:
+  refresh:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Read public EIA data and publish only the latest observation
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          python3 - <<'PY'
+          import base64, csv, datetime as dt, json, os, subprocess, urllib.request
+          series = 'EMD_EPD2D_PTE_NUS_DPG'
+          today = dt.datetime.now(dt.timezone.utc).date()
+          path = 'repos/' + os.environ['GITHUB_REPOSITORY'] + '/contents/data/us-diesel.json'
+          old = json.loads(subprocess.check_output(['gh','api',path]))
+          prev = json.loads(base64.b64decode(old['content']))['response']['data'][0]
+          def get(url):
+              with urllib.request.urlopen(url, timeout=25) as response:
+                  return response.read().decode('utf-8-sig')
+          def eia():
+              row = json.loads(get('https://api.eia.gov/v2/seriesid/PET.'+series+'.W?api_key=DEMO_KEY&length=1'))['response']['data'][0]
+              if row['series'] != series or row['duoarea'] != 'NUS' or row['units'] != '$/GAL':
+                  raise ValueError('Unexpected series')
+              return row['period'], row['value']
+          def fred():
+              row = list(csv.DictReader(get('https://fred.stlouisfed.org/graph/fredgraph.csv?id=GASDESW').splitlines()))[-1]
+              return row['observation_date'], row['GASDESW']
+          for source in (eia, fred):
+              try:
+                  date, value = source()
+                  day, price = dt.date.fromisoformat(date), float(value)
+                  if day.weekday() != 0 or not 0 <= (today-day).days <= 8 or not 0 < price < 30:
+                      raise ValueError('Invalid or stale observation')
+                  if day < dt.date.fromisoformat(prev['period']):
+                      raise ValueError('Older than published file')
+                  if day == dt.date.fromisoformat(prev['period']) and price != prev['value']:
+                      raise ValueError('Review revised price manually')
+                  print(source.__name__, date, price)
+                  if date == prev['period']:
+                      if (today-day).days >= 7:
+                          continue
+                      break
+                  payload = {'response':{'data':[{'period':date,'series':series,'value':price}]}}
+                  encoded = base64.b64encode((json.dumps(payload,separators=(',',':'))+'\n').encode()).decode()
+                  subprocess.run(['gh','api','--method','PUT',path,'--silent','-f','sha='+old['sha'],'-f','content='+encoded,'-f','message=Update EIA US diesel '+date+' [skip ci]'],check=True)
+                  break
+              except (OSError, ValueError, KeyError, TypeError, IndexError) as err:
+                  print(source.__name__,type(err).__name__,str(err)[:100])
+          else:
+              raise SystemExit('No new verified observation available. Check EIA publication or source access.')
+          PY
