@@ -305,6 +305,9 @@ function createContractLaneBookingDraft(lane = {}) {
     emptyMiles: '',
     startingLocation: '',
     freightDescription: '',
+    length: '',
+    width: '',
+    height: '',
     requestedPickupDate: '',
     expectedDeliveryDate: '',
     teamRequired: false,
@@ -22674,6 +22677,22 @@ function openReportLoadDetails(load) {
                           required
                         />
                       </label>
+
+                      <div className="quote-engine-field-grid three-column" role="group" aria-label="Optional freight dimensions">
+                        {['length', 'width', 'height'].map((field) => (
+                          <label key={field} className="quote-engine-field">
+                            <span>{field[0].toUpperCase() + field.slice(1)}</span>
+                            <QuoteEngineBufferedField
+                              type="number"
+                              min="0.01"
+                              step="0.01"
+                              placeholder="Optional"
+                              value={contractLaneBookingDraft[field]}
+                              onCommit={(value) => updateContractLaneBookingDraft(field, value)}
+                            />
+                          </label>
+                        ))}
+                      </div>
 
                       <label className="quote-engine-field">
                         <span>Requested Pickup Date <em>Required</em></span>
