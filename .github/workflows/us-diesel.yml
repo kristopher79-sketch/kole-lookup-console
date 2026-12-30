@@ -5,7 +5,10 @@ on:
     branches: [main]
     paths: ['.github/workflows/us-diesel.yml']
   schedule:
-    - cron: '17 13,14,15,18,22 * * 2-5'
+    # Tuesday release window, including both EST and EDT. Schedules use UTC.
+    - cron: '7,27,47 13-16 * * 2'
+    - cron: '17 18,22 * * 2'
+    - cron: '17 13,15,18,22 * * 3-5'
 permissions:
   contents: write
 concurrency: weekly-us-diesel
@@ -47,7 +50,7 @@ jobs:
                       raise ValueError('Older than published file')
                   if day == dt.date.fromisoformat(prev['period']) and price != prev['value']:
                       raise ValueError('Review revised price manually')
-                  print(source.__name__, date, price)
+                  print(source.__name__, date, price, flush=True)
                   if date == prev['period']:
                       if (today-day).days >= 7:
                           pending = True
@@ -56,6 +59,10 @@ jobs:
                   payload = {'response':{'data':[{'period':date,'series':series,'value':price}]}}
                   encoded = base64.b64encode((json.dumps(payload,separators=(',',':'))+'\n').encode()).decode()
                   subprocess.run(['gh','api','--method','PUT',path,'--silent','-f','sha='+old['sha'],'-f','content='+encoded,'-f','message=Update EIA US diesel '+date+' [skip ci]'],check=True)
+                  published = json.loads(subprocess.check_output(['gh','api',path]))
+                  if json.loads(base64.b64decode(published['content'])) != payload:
+                      raise SystemExit('Published file did not match the EIA observation.')
+                  print('Confirmed updated file', date, price)
                   break
               except (OSError, ValueError, KeyError, TypeError, IndexError) as err:
                   print(source.__name__,type(err).__name__,str(err)[:100])
